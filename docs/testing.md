@@ -162,6 +162,29 @@ Measured locally on an Apple Silicon MacBook Pro with Temurin JDK 25.0.2 and a w
 | ArchitectureTest inside the JVM | 375.0 ms | 26.6 ms | 14.1x faster |
 | Architecture library size | 4.46 MiB across 5 JARs | 9.8 KiB in 1 source file | 467x smaller |
 
-## Planned JUnit 5 support
+## JUnit 5 support
 
-Stage 1 covers zero-dependency `void test*()` methods and `[test.dependencies]`. Stage 2 will add optional JUnit 5 support through `[test.maven]` in `ja.toml` and `[[test_maven]]` in `ja.lock`. Test Maven artifacts will stay isolated from production builds, and `ja` will scan only the compiled `src/test` directory in Go for JUnit annotations so JUnit skips classpath scanning at startup.
+`ja test` supports JUnit 5 out of the box through `[test.maven]` in `ja.toml`:
+
+```sh
+ja add --test org.junit.jupiter:junit-jupiter:5.11.4
+```
+
+This adds `org.junit.jupiter:junit-jupiter` under `[test.maven]` in `ja.toml` and pins its transitive artifacts under `[[test_maven]]` in `ja.lock`. Whenever `junit-jupiter-api` or `junit-platform-engine` is resolved, `ja` automatically resolves matching `junit-jupiter-engine` and `junit-platform-launcher` versions into `[[test_maven]]`. Test Maven JARs stay strictly excluded from `src/main`, `ja run`, `ja lint`, and production fat JARs.
+
+### How JUnit 5 discovery stays fast
+
+Instead of letting JUnit Platform scan every JAR on the classpath, `ja` inspects only the compiled `.class` files in `src/test` in Go:
+
+- It recognizes `@Test`, `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`, `@Nested`, `@Suite`, `@Testable`, `@AnalyzeClasses`, and `@ArchTest`, plus inherited base test classes and custom meta-annotations declared inside `src/test`.
+- It passes exact top-level test class names to a small cached `__JaJUnitRunner` using `DiscoverySelectors.selectClass(...)`. Because `__JaJUnitRunner` has no compile-time dependency on your source files, its compiled bytecode stays cached across edits to `src/main` and `src/test`.
+- `--filter`, `--json`, `--jvm-arg`, and `--timing` work identically for JUnit 5 suites, plain Stage 1 suites, and mixed suites during migration.
+
+### Local JUnit 5 benchmarks
+
+Measured locally on an Apple Silicon MacBook Pro with Temurin JDK 25.0.2 and a warm Gradle 9.7.1 daemon with `--configuration-cache`, running 10 identical JUnit 5 tests (`@Test`, `@BeforeEach`, `@ParameterizedTest`, `@Nested`) on JUnit Jupiter 5.11.4:
+
+| Metric | Gradle 9.7.1 and JUnit 5 | ja and JUnit 5 | ja and Stage 1 plain |
+| --- | --- | --- | --- |
+| Run tests with code unchanged, fresh test JVM | 907.6 ms | 233.5 ms, 3.89x faster | 36.4 ms, 24.95x faster |
+| Edit 1 test file, compile, and run tests | 936.1 ms | 262.1 ms, 3.57x faster | 48.1 ms, 19.45x faster |

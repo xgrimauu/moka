@@ -42,7 +42,7 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 - Single-module projects only right now. Multi-module workspaces are not implemented yet.
 - No Gradle or Maven plugin compatibility, by design.
 - `org.projectlombok:lombok` is rejected explicitly. Standard JSR-269 processors like MapStruct are supported in `[processors]`.
-- Testing currently runs zero-dependency `void test*()` methods. JUnit 5 support is planned next. See [docs/testing.md](docs/testing.md) for how testing works today.
+- Testing supports both zero-dependency `void test*()` methods and JUnit 5 via `[test.maven]`. See [docs/testing.md](docs/testing.md) for how testing works today.
 - No IntelliJ or Eclipse import plugin yet for syncing `ja.toml` automatically.
 - No remote build cache or Maven publishing command yet.
 - Developed and benchmarked on macOS and Linux. Windows is untested.
@@ -108,6 +108,10 @@ ja-json = "../ja-json"
 # Test-only source dependencies: excluded from ja run, ja lint, and fat JARs
 [test.dependencies]
 ja-arch = "github.com/xgrimauu/ja-arch@v0.1.0"
+
+# Test-only Maven JARs: excluded from ja run, ja lint, and fat JARs
+[test.maven]
+"org.junit.jupiter:junit-jupiter" = "5.11.4"
 
 # Existing Maven Central JARs with transitive POM resolution
 [maven]
@@ -226,10 +230,10 @@ The build tool is only half the story. Modern Java already has virtual threads, 
 
 The plan is to grow a small set of explicit, reflection-free Java libraries distributed as pinned Git source packages alongside `ja`:
 
-1. [ja-arch](https://github.com/xgrimauu/ja-arch) is already published. It enforces hexagonal and package architecture rules in 10 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
-2. Testing Stage 2 adds optional JUnit 5 support via `[test.maven]` and Go-side annotation scanning so existing suites can move over without JUnit classpath scanning.
-3. Incremental public-signature hashing in `ja` skips recompiling downstream modules when only method bodies change.
-4. Small focused packages for HTTP routing, JSON serialization without reflection, explicit SQL, and structured logging will follow the same zero-magic rule as `ja-arch`.
+1. [ja-arch](https://github.com/xgrimauu/ja-arch) enforces hexagonal and package architecture rules in 10 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
+2. [ja-web](https://github.com/xgrimauu/ja-web) provides a zero-dependency, reflection-free JSON web server on `jdk.httpserver` and virtual threads with separated server configuration and domain route declarations.
+3. Small focused packages for outbound HTTP (`ja-http`), compile-time JSON serialization without reflection, explicit SQL, and structured logging will follow the same zero-magic rule.
+4. Editor sync (`ja ide`) will generate IntelliJ and VS Code metadata from `ja.toml` and `ja.lock` without maintaining custom editor plugins.
 5. Optional GraalVM Native Image builds via `ja build --native` become straightforward once projects and libraries stay free of runtime reflection.
 
 ## Documentation

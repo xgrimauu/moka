@@ -330,6 +330,9 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 			if _, err := ensureLockedMavenJars(cacheDir, lockfile.Maven); err != nil {
 				return ResolvedDeps{}, err
 			}
+			if _, err := ensureLockedMavenJars(cacheDir, lockfile.TestMaven); err != nil {
+				return ResolvedDeps{}, err
+			}
 			if _, err := ensureLockedMavenJars(cacheDir, lockfile.Processors); err != nil {
 				return ResolvedDeps{}, err
 			}
@@ -349,8 +352,11 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 	// Build lookup maps for locked remote deps.
 	lockedGitByRepo := make(map[string]LockedGit)
 	var mavenEntries []DepInfo
+	var testMavenEntries []DepInfo
 	var mavenClasspath []string
 	var mavenTokens []string
+	var testMavenClasspath []string
+	var testMavenTokens []string
 	var processorEntries []DepInfo
 
 	if lockfile != nil {
@@ -374,6 +380,19 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 			})
 			mavenClasspath = append(mavenClasspath, jarPath)
 			mavenTokens = append(mavenTokens, "maven:"+mavenJar.SHA256)
+		}
+		for _, testJar := range lockfile.TestMaven {
+			jarPath := mavenCachedJarPath(cacheDir, testJar.SHA256)
+			testMavenEntries = append(testMavenEntries, DepInfo{
+				Name:           testJar.Coord,
+				Kind:           "test-maven",
+				Spec:           testJar.Coord,
+				ClasspathEntry: jarPath,
+				CacheToken:     "test-maven:" + testJar.SHA256,
+				UsesReflection: testJar.UsesReflection,
+			})
+			testMavenClasspath = append(testMavenClasspath, jarPath)
+			testMavenTokens = append(testMavenTokens, "test-maven:"+testJar.SHA256)
 		}
 		for _, procJar := range lockfile.Processors {
 			jarPath := mavenCachedJarPath(cacheDir, procJar.SHA256)
@@ -471,6 +490,10 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 
 		var depClasspath []string
 		var depTokens []string
+		if strings.HasPrefix(kind, "test-") {
+			depClasspath = append(depClasspath, testMavenClasspath...)
+			depTokens = append(depTokens, testMavenTokens...)
+		}
 		depClasspath = append(depClasspath, mavenClasspath...)
 		depTokens = append(depTokens, mavenTokens...)
 
@@ -543,6 +566,9 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 
 	for _, entry := range mavenEntries {
 		addEntry(entry)
+	}
+	for _, entry := range testMavenEntries {
+		addTestEntry(entry)
 	}
 
 	return ResolvedDeps{
@@ -650,46 +676,62 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		Ref  string
 	}
 	selectedGit := make(map[string]gitReq) // normalized repo -> chosen req
+	selectedTestGit := make(map[string]gitReq)
 	fetchedGit := make(map[string]LockedGit)
+	fetchedTestGit := make(map[string]LockedGit)
 	mavenRoots := make(map[string]mavenCoord)
+	testMavenRoots := make(map[string]mavenCoord)
 	procRoots := make(map[string]mavenCoord)
 	visitedDirs := make(map[string]bool)
 
-	var collect func(dir string, manifest *Manifest) error
-	collect = func(dir string, manifest *Manifest) error {
+	var collect func(dir string, manifest *Manifest, isTest bool) error
+	collect = func(dir string, manifest *Manifest, isTest bool) error {
 		absDir, err := filepath.Abs(dir)
 		if err != nil {
 			return err
 		}
-		if visitedDirs[absDir] {
+		visitKey := absDir
+		if isTest {
+			visitKey = "test:" + absDir
+		}
+		if visitedDirs[visitKey] {
 			return nil
 		}
-		visitedDirs[absDir] = true
+		visitedDirs[visitKey] = true
+
+		targetMaven := mavenRoots
+		targetGit := selectedGit
+		if isTest {
+			targetMaven = testMavenRoots
+			targetGit = selectedTestGit
+		}
 
 		for groupArtifact, version := range manifest.Maven {
 			coord, err := parseMavenCoord(groupArtifact + ":" + strings.TrimSpace(version))
 			if err != nil {
 				return err
 			}
-			if existing, ok := mavenRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
-				mavenRoots[coord.GA()] = coord
+			if existing, ok := targetMaven[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
+				targetMaven[coord.GA()] = coord
 			}
 		}
 
-		for groupArtifact, version := range manifest.Processors {
-			spec := strings.TrimSpace(version)
-			if isLocalDepSpec(absDir, spec) {
-				continue
-			}
-			coord, err := parseMavenCoord(groupArtifact + ":" + spec)
-			if err != nil {
-				return err
-			}
-			if err := checkProcessorSupported(coord); err != nil {
-				return err
-			}
-			if existing, ok := procRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
-				procRoots[coord.GA()] = coord
+		if !isTest {
+			for groupArtifact, version := range manifest.Processors {
+				spec := strings.TrimSpace(version)
+				if isLocalDepSpec(absDir, spec) {
+					continue
+				}
+				coord, err := parseMavenCoord(groupArtifact + ":" + spec)
+				if err != nil {
+					return err
+				}
+				if err := checkProcessorSupported(coord); err != nil {
+					return err
+				}
+				if existing, ok := procRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
+					procRoots[coord.GA()] = coord
+				}
 			}
 		}
 
@@ -709,7 +751,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 						return err
 					}
 					if ok {
-						if err := collect(localPath, subManifest); err != nil {
+						if err := collect(localPath, subManifest, isTest); err != nil {
 							return err
 						}
 					}
@@ -722,19 +764,27 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 				return fmt.Errorf("dependency %s: %w", name, err)
 			}
 			repoKey := normalizeGitRepoKey(gitSpec.URL)
-			if existing, ok := selectedGit[repoKey]; !ok || compareVersions(gitSpec.Ref, existing.Ref) > 0 {
-				selectedGit[repoKey] = gitReq{Name: name, URL: gitSpec.URL, Ref: gitSpec.Ref}
+			if existing, ok := targetGit[repoKey]; !ok || compareVersions(gitSpec.Ref, existing.Ref) > 0 {
+				targetGit[repoKey] = gitReq{Name: name, URL: gitSpec.URL, Ref: gitSpec.Ref}
 			}
 		}
 		return nil
 	}
 
-	if err := collect(absProjectDir, rootManifest); err != nil {
+	if err := collect(absProjectDir, rootManifest, false); err != nil {
 		return nil, err
 	}
 
-	selectedTestGit := make(map[string]gitReq)
-	fetchedTestGit := make(map[string]LockedGit)
+	for groupArtifact, version := range rootManifest.Test.Maven {
+		coord, err := parseMavenCoord(groupArtifact + ":" + strings.TrimSpace(version))
+		if err != nil {
+			return nil, err
+		}
+		if existing, ok := testMavenRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
+			testMavenRoots[coord.GA()] = coord
+		}
+	}
+
 	if len(rootManifest.Test.Dependencies) > 0 {
 		testNames := make([]string, 0, len(rootManifest.Test.Dependencies))
 		for name := range rootManifest.Test.Dependencies {
@@ -751,7 +801,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 						return nil, err
 					}
 					if ok {
-						if err := collect(localPath, subManifest); err != nil {
+						if err := collect(localPath, subManifest, true); err != nil {
 							return nil, err
 						}
 					}
@@ -801,7 +851,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 				return nil, err
 			}
 			if ok {
-				if err := collect(gitDir, subManifest); err != nil {
+				if err := collect(gitDir, subManifest, false); err != nil {
 					return nil, err
 				}
 			}
@@ -835,7 +885,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 				return nil, err
 			}
 			if ok {
-				if err := collect(gitDir, subManifest); err != nil {
+				if err := collect(gitDir, subManifest, true); err != nil {
 					return nil, err
 				}
 			}
@@ -845,11 +895,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		}
 	}
 
-	mavenRootList := make([]mavenCoord, 0, len(mavenRoots))
-	for _, coord := range mavenRoots {
-		mavenRootList = append(mavenRootList, coord)
-	}
-	sort.Slice(mavenRootList, func(i, j int) bool { return mavenRootList[i].String() < mavenRootList[j].String() })
+	mavenRootList := sortedMavenCoords(mavenRoots)
 
 	resolver := newMavenResolver(cacheDir)
 	lockedMaven, err := resolver.resolveAll(mavenRootList)
@@ -857,11 +903,12 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		return nil, err
 	}
 
-	procRootList := make([]mavenCoord, 0, len(procRoots))
-	for _, coord := range procRoots {
-		procRootList = append(procRootList, coord)
+	lockedTestMaven, err := resolveTestMavenJars(resolver, lockedMaven, testMavenRoots)
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(procRootList, func(i, j int) bool { return procRootList[i].String() < procRootList[j].String() })
+
+	procRootList := sortedMavenCoords(procRoots)
 
 	lockedProcs, err := resolver.resolveAll(procRootList)
 	if err != nil {
@@ -883,10 +930,97 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		Git:          lockedGit,
 		TestGit:      lockedTestGit,
 		Maven:        lockedMaven,
+		TestMaven:    lockedTestMaven,
 		Processors:   lockedProcs,
 	}
 	if err := saveLockfile(absProjectDir, lockfile); err != nil {
 		return nil, err
 	}
 	return lockfile, nil
+}
+
+func sortedMavenCoords(coordsByGA map[string]mavenCoord) []mavenCoord {
+	list := make([]mavenCoord, 0, len(coordsByGA))
+	for _, coord := range coordsByGA {
+		list = append(list, coord)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].String() < list[j].String() })
+	return list
+}
+
+func resolveTestMavenJars(resolver *mavenResolver, prodJars []LockedJar, testRoots map[string]mavenCoord) ([]LockedJar, error) {
+	if len(testRoots) == 0 {
+		return nil, nil
+	}
+
+	resolved, err := resolver.resolveAll(sortedMavenCoords(testRoots))
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure JUnit 5 Jupiter engine and JUnit Platform launcher are present whenever
+	// JUnit Jupiter API or JUnit Platform engine is resolved in [test.maven].
+	for pass := 0; pass < 2; pass++ {
+		versionByGA := make(map[string]string, len(prodJars)+len(resolved))
+		for _, jar := range prodJars {
+			if coord, parseErr := parseMavenCoord(jar.Coord); parseErr == nil {
+				versionByGA[coord.GA()] = coord.Version
+			}
+		}
+		for _, jar := range resolved {
+			if coord, parseErr := parseMavenCoord(jar.Coord); parseErr == nil {
+				if existing, ok := versionByGA[coord.GA()]; !ok || compareVersions(coord.Version, existing) > 0 {
+					versionByGA[coord.GA()] = coord.Version
+				}
+			}
+		}
+
+		addedCompanion := false
+		if apiVersion, hasAPI := versionByGA["org.junit.jupiter:junit-jupiter-api"]; hasAPI {
+			if _, hasEngine := versionByGA["org.junit.jupiter:junit-jupiter-engine"]; !hasEngine {
+				testRoots["org.junit.jupiter:junit-jupiter-engine"] = mavenCoord{
+					Group:    "org.junit.jupiter",
+					Artifact: "junit-jupiter-engine",
+					Version:  apiVersion,
+				}
+				addedCompanion = true
+			}
+		}
+		if engineVersion, hasPlatformEngine := versionByGA["org.junit.platform:junit-platform-engine"]; hasPlatformEngine {
+			if _, hasLauncher := versionByGA["org.junit.platform:junit-platform-launcher"]; !hasLauncher {
+				testRoots["org.junit.platform:junit-platform-launcher"] = mavenCoord{
+					Group:    "org.junit.platform",
+					Artifact: "junit-platform-launcher",
+					Version:  engineVersion,
+				}
+				addedCompanion = true
+			}
+		}
+		if !addedCompanion {
+			break
+		}
+		resolved, err = resolver.resolveAll(sortedMavenCoords(testRoots))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	prodVersionByGA := make(map[string]string, len(prodJars))
+	for _, jar := range prodJars {
+		if coord, parseErr := parseMavenCoord(jar.Coord); parseErr == nil {
+			prodVersionByGA[coord.GA()] = coord.Version
+		}
+	}
+
+	filtered := make([]LockedJar, 0, len(resolved))
+	for _, jar := range resolved {
+		coord, parseErr := parseMavenCoord(jar.Coord)
+		if parseErr == nil {
+			if prodVersion, exists := prodVersionByGA[coord.GA()]; exists && compareVersions(prodVersion, coord.Version) >= 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, jar)
+	}
+	return filtered, nil
 }

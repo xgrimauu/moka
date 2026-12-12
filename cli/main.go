@@ -728,8 +728,17 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 			section, entryKey, entryValue = "test.dependencies", alias, spec
 			addedLabel = "test " + alias + " -> " + spec
 		} else if looksLikeMavenSpec(spec) {
-			fmt.Fprintln(stderr, "ja add: --test Maven dependencies are not yet supported; pass a local folder, local .jar, or Git repo@ref")
-			return 1
+			mavenCoord, err := parseMavenCoord(spec)
+			if err != nil {
+				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				return 1
+			}
+			if manifest.Test.Maven == nil {
+				manifest.Test.Maven = make(map[string]string)
+			}
+			manifest.Test.Maven[mavenCoord.GA()] = mavenCoord.Version
+			section, entryKey, entryValue = "test.maven", mavenCoord.GA(), mavenCoord.Version
+			addedLabel = "test " + mavenCoord.String()
 		} else {
 			gitSpec, err := parseGitSpec(spec)
 			if err != nil {

@@ -23,6 +23,7 @@ const (
 
 type TestConfig struct {
 	Dependencies map[string]string `toml:"dependencies,omitempty"`
+	Maven        map[string]string `toml:"maven,omitempty"`
 }
 
 type Manifest struct {
@@ -43,6 +44,7 @@ type Lockfile struct {
 	Git          []LockedGit `toml:"git,omitempty"`
 	TestGit      []LockedGit `toml:"test_git,omitempty"`
 	Maven        []LockedJar `toml:"maven,omitempty"`
+	TestMaven    []LockedJar `toml:"test_maven,omitempty"`
 	Processors   []LockedJar `toml:"processors,omitempty"`
 }
 
@@ -184,6 +186,7 @@ func saveManifest(projectDir string, manifest *Manifest) error {
 	writeStringMap("maven", manifest.Maven)
 	writeStringMap("processors", manifest.Processors)
 	writeStringMap("test.dependencies", manifest.Test.Dependencies)
+	writeStringMap("test.maven", manifest.Test.Maven)
 
 	if len(manifest.Lint) > 0 {
 		if wroteTop || builder.Len() > 0 {
@@ -379,6 +382,7 @@ func saveLockfile(projectDir string, lockfile *Lockfile) error {
 	sort.Slice(lockfile.Git, func(i, j int) bool { return lockfile.Git[i].Name < lockfile.Git[j].Name })
 	sort.Slice(lockfile.TestGit, func(i, j int) bool { return lockfile.TestGit[i].URL < lockfile.TestGit[j].URL })
 	sort.Slice(lockfile.Maven, func(i, j int) bool { return lockfile.Maven[i].Coord < lockfile.Maven[j].Coord })
+	sort.Slice(lockfile.TestMaven, func(i, j int) bool { return lockfile.TestMaven[i].Coord < lockfile.TestMaven[j].Coord })
 	sort.Slice(lockfile.Processors, func(i, j int) bool { return lockfile.Processors[i].Coord < lockfile.Processors[j].Coord })
 
 	var builder strings.Builder
@@ -415,6 +419,7 @@ func saveLockfile(projectDir string, lockfile *Lockfile) error {
 	}
 
 	writeJars("maven", lockfile.Maven)
+	writeJars("test_maven", lockfile.TestMaven)
 	writeJars("processors", lockfile.Processors)
 
 	return writeFileAtomic(filepath.Join(projectDir, lockFileName), []byte(builder.String()))
@@ -553,6 +558,16 @@ func computeRemoteManifestHash(projectDir string, root *Manifest) (string, error
 			entries = append(entries, "test-git:"+name+"="+spec)
 		}
 	}
+	if len(root.Test.Maven) > 0 {
+		testMvnKeys := make([]string, 0, len(root.Test.Maven))
+		for coordKey := range root.Test.Maven {
+			testMvnKeys = append(testMvnKeys, coordKey)
+		}
+		sort.Strings(testMvnKeys)
+		for _, coordKey := range testMvnKeys {
+			entries = append(entries, "test-maven:"+coordKey+"="+strings.TrimSpace(root.Test.Maven[coordKey]))
+		}
+	}
 	sort.Strings(entries)
 	hasher := sha256.New()
 	hasher.Write([]byte("ja-lock-v" + strconv.Itoa(lockVersion) + "\n"))
@@ -615,6 +630,9 @@ func hasRemoteDeps(projectDir string, root *Manifest) (bool, error) {
 	}
 	if err := walk(projectDir, root); err != nil {
 		return false, err
+	}
+	if !found && len(root.Test.Maven) > 0 {
+		return true, nil
 	}
 	if !found && len(root.Test.Dependencies) > 0 {
 		absRoot, err := filepath.Abs(projectDir)

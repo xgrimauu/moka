@@ -42,7 +42,7 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - Two-stage cached compile compiles `src/main` through the normal build cache, then compiles `src/test` against `<mainClasses>`, main dependencies, and annotation processors through `JaWorker`.
 - Execute tests in a fresh `java -ea` process for clean static state and thread isolation on every run.
 - Stage 1 is implemented for zero-dependency plain Java `test*()` methods plus `[test.dependencies]` via `ja add --test <path|repo@ref>` and `[[test_git]]` in `ja.lock`, keeping test-only local and Git libraries strictly out of `ja run`, `ja lint`, and production fat JARs. `cli/classfile.go` inspects compiled `src/test` `.class` files in Go to discover non-private `void test*()` methods, generates a reflection-free `__JaTestRunner` with per-package `__JaTestBridge` helpers for package-private access without loading `java.util.Formatter`, caches runner bytecode across test-body edits and filter changes, prints compact pass, fail, and timing lines, and supports `--filter`, `--json`, `--jvm-arg`, and `--timing`.
-- Stage 2 will add JUnit 5 support via `[test.maven]` in `ja.toml` and `[[test_maven]]` in `ja.lock` so test Maven dependencies never enter production builds or fat JARs. `cli/classfile.go` will scan only `<testClassesDir>` for JUnit annotations to eliminate JUnit classpath scanning, and invoke a small embedded `LauncherFactory` runner with the same compact output, `--filter`, and `--json`.
+- Stage 2 is implemented for JUnit 5 via `[test.maven]` in `ja.toml` and `[[test_maven]]` in `ja.lock` via `ja add --test group:artifact:version`, automatically adding matching `junit-jupiter-engine` and `junit-platform-launcher` companions when `junit-jupiter-api` or `junit-platform-engine` is resolved while keeping test Maven JARs strictly out of `ja run`, `ja lint`, and production fat JARs. `cli/classfile.go` scans only compiled `src/test` bytecode in Go for JUnit 5 annotations (`@Test`, `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`, `@Nested`, `@Suite`, `@Testable`, `@AnalyzeClasses`, `@ArchTest`, plus inherited and custom meta-annotations) and passes exact top-level class names to a cached static `__JaJUnitRunner` (`cli/junit_runner.go`) built on `LauncherFactory` with zero classpath scanning and matching `--filter`, `--json`, `--jvm-arg`, and `--timing` behavior. Mixed projects with both JUnit 5 classes and plain `void test*()` classes run both without double-running JUnit classes.
 
 ## Repository map
 
@@ -50,7 +50,7 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - `worker/` is a flat `--release 17` `ja` project containing `worker/src/main/worker/{JaWorker,LintRunner,LintDiagnostic,LintRule,UnusedImportRule,WildcardImportRule}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
 - `cli/` contains the Go module `ja` at version 0.3.0, the embedded precompiled `cli/worker/ja-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/ja`.
 - `cli/main.go` parses `run`, `build`, `test`, `lint`, `init`, `add`, `sync`, `deps`, `daemon`, `clean`, and `version`, wires standard input and output, forwards `SIGINT` and `SIGTERM`, executes `java`, and packages deterministic fat JARs.
-- `cli/test_cmd.go` implements `ja test` with two-stage cached compilation of `src/main` and `src/test`, bytecode test discovery strictly in `src/test`, reflection-free generated runner caching, `-ea` execution, `--filter`, `--json`, and `--timing`.
+- `cli/test_cmd.go` and `cli/junit_runner.go` implement `ja test` with two-stage cached compilation of `src/main` and `src/test`, Go bytecode discovery strictly in `src/test` for both Stage 1 `void test*()` methods and Stage 2 JUnit 5 classes, cached runner compilation, `-ea` execution, `--filter`, `--json`, and `--timing`.
 - `cli/lint.go` delegates linting to `JaWorker` over Unix sockets or one-shot `--stdio`, applies `ja.toml` `[lint]` levels, filters `--file` findings, and formats plain or `--json` output.
 - `cli/manifest.go` reads and writes `ja.toml` and TOML `ja.lock` with `github.com/pelletier/go-toml/v2`, preserves comments on `ja add`, rejects unknown manifest keys, and computes remote dependency hashes so unchanged manifests skip resolution.
 - `cli/deps.go` resolves and compiles local source folders, local JARs, Git source repositories, Maven runtime dependencies, and separate JSR-269 annotation processors with Minimal Version Selection, cycle detection, and SHA-256 verification.
@@ -94,7 +94,6 @@ ja run bench --response-only
 
 ## Planned stages
 
-1. Add Stage 2 JUnit 5 support to `ja test` via `[test.maven]`, `[test.dependencies]`, `[[test_maven]]` in `ja.lock`, annotation scanning in `cli/classfile.go`, and a small `LauncherFactory` runner.
-2. Extend `cli/classfile.go` to hash public class signatures so downstream modules skip recompilation when only method bodies change.
-3. Build small, explicit, reflection-free Java libraries for HTTP, JSON, SQL, and logging published as Git source packages.
-4. Add optional `ja build --native` integration for GraalVM Native Image on reflection-free projects.
+1. Add `ja ide` project file generation for IntelliJ and VS Code from `ja.toml` and `ja.lock`.
+2. Build small, explicit, reflection-free Java libraries for outbound HTTP (`ja-http`), compile-time JSON, explicit SQL, and structured logging alongside [ja-arch](https://github.com/xgrimauu/ja-arch) and [ja-web](https://github.com/xgrimauu/ja-web).
+3. Add optional `ja build --native` integration for GraalVM Native Image on reflection-free projects.

@@ -51,12 +51,17 @@ type parsedTestMethod struct {
 
 type classInfo struct {
 	BinaryName            string
+	SuperName             string
 	MajorVersion          uint16
 	MainRank              int
 	UsesReflection        bool
 	IsConcreteClass       bool
+	IsAnnotation          bool
 	HasAccessibleNoArgCtr bool
 	TestMethods           []parsedTestMethod
+	ClassAnnotations      []string
+	FieldAnnotations      []string
+	MethodAnnotations     []string
 }
 
 type byteReader struct {
@@ -922,8 +927,16 @@ func parseClassFile(data []byte) (classInfo, error) {
 	}
 	binaryName := strings.ReplaceAll(utf8Pool[thisNameIndex], "/", ".")
 
-	if err := reader.skip(2); err != nil { // super_class
+	superClass, err := reader.u2()
+	if err != nil {
 		return classInfo{}, err
+	}
+	superName := ""
+	if superClass != 0 && int(superClass) < len(classNameIndex) {
+		superNameIdx := classNameIndex[superClass]
+		if int(superNameIdx) < len(utf8Pool) && utf8Pool[superNameIdx] != "" {
+			superName = strings.ReplaceAll(utf8Pool[superNameIdx], "/", ".")
+		}
 	}
 	interfaceCount, err := reader.u2()
 	if err != nil {
@@ -937,13 +950,16 @@ func parseClassFile(data []byte) (classInfo, error) {
 	if err != nil {
 		return classInfo{}, err
 	}
+	var fieldAnnotations []string
 	for i := 0; i < int(fieldCount); i++ {
 		if err := reader.skip(6); err != nil {
 			return classInfo{}, err
 		}
-		if err := skipAttributes(&reader); err != nil {
+		annotations, err := readVisibleAnnotationTypes(&reader, utf8Pool)
+		if err != nil {
 			return classInfo{}, err
 		}
+		fieldAnnotations = append(fieldAnnotations, annotations...)
 	}
 
 	methodCount, err := reader.u2()
@@ -951,10 +967,12 @@ func parseClassFile(data []byte) (classInfo, error) {
 		return classInfo{}, err
 	}
 	isConcreteClass := classFlags&(accInterface|accAbstract|accAnnotation|accModule|accSynthetic) == 0
+	isAnnotation := classFlags&accAnnotation != 0
 	canRunInstanceMain := classFlags&(accInterface|accAbstract|accAnnotation|accModule) == 0
 	bestRank := 0
 	hasAccessibleNoArgCtr := false
 	var rawTestMethods []parsedTestMethod
+	var methodAnnotations []string
 
 	for i := 0; i < int(methodCount); i++ {
 		methodFlags, err := reader.u2()
@@ -969,7 +987,8 @@ func parseClassFile(data []byte) (classInfo, error) {
 		if err != nil {
 			return classInfo{}, err
 		}
-		if err := skipAttributes(&reader); err != nil {
+		annotations, err := readVisibleAnnotationTypes(&reader, utf8Pool)
+		if err != nil {
 			return classInfo{}, err
 		}
 
@@ -986,6 +1005,10 @@ func parseClassFile(data []byte) (classInfo, error) {
 
 		if methodFlags&(accPrivate|accAbstract|accSynthetic|accBridge) != 0 {
 			continue
+		}
+
+		if len(annotations) > 0 {
+			methodAnnotations = append(methodAnnotations, annotations...)
 		}
 
 		isStatic := methodFlags&accStatic != 0
@@ -1016,6 +1039,11 @@ func parseClassFile(data []byte) (classInfo, error) {
 		}
 	}
 
+	classAnnotations, err := readVisibleAnnotationTypes(&reader, utf8Pool)
+	if err != nil {
+		return classInfo{}, err
+	}
+
 	var testMethods []parsedTestMethod
 	if isConcreteClass && len(rawTestMethods) > 0 {
 		for _, testMethod := range rawTestMethods {
@@ -1027,33 +1055,115 @@ func parseClassFile(data []byte) (classInfo, error) {
 
 	return classInfo{
 		BinaryName:            binaryName,
+		SuperName:             superName,
 		MajorVersion:          majorVersion,
 		MainRank:              bestRank,
 		UsesReflection:        usesReflection,
 		IsConcreteClass:       isConcreteClass,
+		IsAnnotation:          isAnnotation,
 		HasAccessibleNoArgCtr: hasAccessibleNoArgCtr,
 		TestMethods:           testMethods,
+		ClassAnnotations:      classAnnotations,
+		FieldAnnotations:      fieldAnnotations,
+		MethodAnnotations:     methodAnnotations,
 	}, nil
 }
 
-func skipAttributes(reader *byteReader) error {
+func readVisibleAnnotationTypes(reader *byteReader, utf8Pool []string) ([]string, error) {
 	count, err := reader.u2()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var types []string
 	for i := 0; i < int(count); i++ {
-		if err := reader.skip(2); err != nil { // attribute_name_index
-			return err
+		attrNameIndex, err := reader.u2()
+		if err != nil {
+			return nil, err
 		}
 		attrLength, err := reader.u4()
 		if err != nil {
+			return nil, err
+		}
+		attrName := ""
+		if int(attrNameIndex) < len(utf8Pool) {
+			attrName = utf8Pool[attrNameIndex]
+		}
+		if attrName != "RuntimeVisibleAnnotations" {
+			if err := reader.skip(int(attrLength)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		attrBytes, err := reader.bytes(int(attrLength))
+		if err != nil {
+			return nil, err
+		}
+		attrReader := byteReader{data: attrBytes}
+		annCount, err := attrReader.u2()
+		if err != nil {
+			continue
+		}
+		for annIdx := 0; annIdx < int(annCount); annIdx++ {
+			typeIndex, err := attrReader.u2()
+			if err != nil {
+				break
+			}
+			if int(typeIndex) < len(utf8Pool) && utf8Pool[typeIndex] != "" {
+				types = append(types, utf8Pool[typeIndex])
+			}
+			if err := skipAnnotationPairs(&attrReader); err != nil {
+				break
+			}
+		}
+	}
+	return types, nil
+}
+
+func skipAnnotationPairs(reader *byteReader) error {
+	pairCount, err := reader.u2()
+	if err != nil {
+		return err
+	}
+	for i := 0; i < int(pairCount); i++ {
+		if err := reader.skip(2); err != nil { // element_name_index
 			return err
 		}
-		if err := reader.skip(int(attrLength)); err != nil {
+		if err := skipAnnotationValue(reader); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func skipAnnotationValue(reader *byteReader) error {
+	tag, err := reader.u1()
+	if err != nil {
+		return err
+	}
+	switch tag {
+	case 'B', 'C', 'D', 'F', 'I', 'J', 'S', 'Z', 's', 'c':
+		return reader.skip(2)
+	case 'e':
+		return reader.skip(4)
+	case '@':
+		if err := reader.skip(2); err != nil { // type_index
+			return err
+		}
+		return skipAnnotationPairs(reader)
+	case '[':
+		numValues, err := reader.u2()
+		if err != nil {
+			return err
+		}
+		for i := 0; i < int(numValues); i++ {
+			if err := skipAnnotationValue(reader); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown annotation value tag %q", tag)
+	}
 }
 
 func findMainClasses(classesDir string) ([]MainCandidate, error) {
@@ -1218,33 +1328,168 @@ func classesDirUsesReflection(classesDir string) (bool, error) {
 }
 
 func findTestMethods(classesDir string) ([]TestMethod, error) {
-	type classEntry struct {
-		className   string
-		simpleName  string
-		packageName string
-		methods     []parsedTestMethod
-	}
-	var classes []classEntry
+	plainTests, _, err := discoverTests(classesDir)
+	return plainTests, err
+}
 
-	err := filepath.WalkDir(classesDir, func(path string, entry fs.DirEntry, walkErr error) error {
+func discoverTests(classesDir string) (plainTests []TestMethod, junitClasses []string, err error) {
+	parsedByName := make(map[string]classInfo)
+
+	err = filepath.WalkDir(classesDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".class") || entry.Name() == "module-info.class" {
 			return nil
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
 		}
-		info, err := parseClassFile(data)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
+		info, parseErr := parseClassFile(data)
+		if parseErr != nil {
+			return fmt.Errorf("parse %s: %w", path, parseErr)
 		}
-		if !info.IsConcreteClass || len(info.TestMethods) == 0 {
-			return nil
-		}
+		parsedByName[info.BinaryName] = info
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 
+	junitMethodAnnotations := map[string]bool{
+		"Lorg/junit/jupiter/api/Test;":                      true,
+		"Lorg/junit/jupiter/params/ParameterizedTest;":      true,
+		"Lorg/junit/jupiter/api/RepeatedTest;":              true,
+		"Lorg/junit/jupiter/api/TestFactory;":               true,
+		"Lorg/junit/jupiter/api/TestTemplate;":              true,
+		"Lorg/junit/platform/commons/annotation/Testable;":  true,
+		"Lcom/tngtech/archunit/junit/ArchTest;":             true,
+	}
+	junitFieldAnnotations := map[string]bool{
+		"Lcom/tngtech/archunit/junit/ArchTest;": true,
+	}
+	junitClassAnnotations := map[string]bool{
+		"Lorg/junit/jupiter/api/Nested;":                    true,
+		"Lorg/junit/platform/suite/api/Suite;":              true,
+		"Lorg/junit/platform/commons/annotation/Testable;":  true,
+		"Lcom/tngtech/archunit/junit/AnalyzeClasses;":       true,
+	}
+
+	// Propagate custom meta-annotations declared inside src/test (e.g. @FastTest annotated with @Test).
+	for {
+		progressed := false
+		for _, info := range parsedByName {
+			if !info.IsAnnotation {
+				continue
+			}
+			descriptor := "L" + strings.ReplaceAll(info.BinaryName, ".", "/") + ";"
+			if junitMethodAnnotations[descriptor] && junitClassAnnotations[descriptor] {
+				continue
+			}
+			for _, ann := range info.ClassAnnotations {
+				if junitMethodAnnotations[ann] && !junitMethodAnnotations[descriptor] {
+					junitMethodAnnotations[descriptor] = true
+					progressed = true
+				}
+				if junitClassAnnotations[ann] && !junitClassAnnotations[descriptor] {
+					junitClassAnnotations[descriptor] = true
+					progressed = true
+				}
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	hasDirectJUnit := make(map[string]bool)
+	for name, info := range parsedByName {
+		if info.IsAnnotation {
+			continue
+		}
+		matched := false
+		for _, ann := range info.MethodAnnotations {
+			if junitMethodAnnotations[ann] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for _, ann := range info.FieldAnnotations {
+				if junitFieldAnnotations[ann] {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, ann := range info.ClassAnnotations {
+				if junitClassAnnotations[ann] {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			hasDirectJUnit[name] = true
+		}
+	}
+
+	// Map nested classes with JUnit tests up to their enclosing class before propagating inheritance,
+	// so ConcreteOuter extends AbstractOuterWithNested still discovers the tests.
+	hasJUnit := make(map[string]bool, len(hasDirectJUnit))
+	for name := range hasDirectJUnit {
+		hasJUnit[name] = true
+		if dollarIdx := strings.IndexByte(name, '$'); dollarIdx >= 0 {
+			hasJUnit[name[:dollarIdx]] = true
+		}
+	}
+	for {
+		progressed := false
+		for name, info := range parsedByName {
+			if hasJUnit[name] || info.SuperName == "" {
+				continue
+			}
+			if hasJUnit[info.SuperName] {
+				hasJUnit[name] = true
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	// Select top-level concrete classes for JUnit Platform LauncherFactory.
+	junitClassSet := make(map[string]bool)
+	for name := range hasJUnit {
+		topLevelName := name
+		if dollarIdx := strings.IndexByte(topLevelName, '$'); dollarIdx >= 0 {
+			topLevelName = topLevelName[:dollarIdx]
+		}
+		if topInfo, exists := parsedByName[topLevelName]; exists && topInfo.IsConcreteClass {
+			junitClassSet[topLevelName] = true
+		}
+	}
+
+	junitClasses = make([]string, 0, len(junitClassSet))
+	for className := range junitClassSet {
+		junitClasses = append(junitClasses, className)
+	}
+	sort.Strings(junitClasses)
+
+	type classEntry struct {
+		className   string
+		simpleName  string
+		packageName string
+		methods     []parsedTestMethod
+	}
+	var plainClasses []classEntry
+	for _, info := range parsedByName {
+		if !info.IsConcreteClass || len(info.TestMethods) == 0 || junitClassSet[info.BinaryName] {
+			continue
+		}
 		packageName := ""
 		simpleName := info.BinaryName
 		if idx := strings.LastIndexByte(info.BinaryName, '.'); idx >= 0 {
@@ -1252,29 +1497,23 @@ func findTestMethods(classesDir string) ([]TestMethod, error) {
 			simpleName = info.BinaryName[idx+1:]
 		}
 		if strings.Contains(simpleName, "$") {
-			return nil
+			continue
 		}
-
-		classes = append(classes, classEntry{
+		plainClasses = append(plainClasses, classEntry{
 			className:   info.BinaryName,
 			simpleName:  simpleName,
 			packageName: packageName,
 			methods:     info.TestMethods,
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
-	sort.Slice(classes, func(i, j int) bool {
-		return classes[i].className < classes[j].className
+	sort.Slice(plainClasses, func(i, j int) bool {
+		return plainClasses[i].className < plainClasses[j].className
 	})
 
-	var testMethods []TestMethod
-	for _, testClass := range classes {
+	for _, testClass := range plainClasses {
 		for _, method := range testClass.methods {
-			testMethods = append(testMethods, TestMethod{
+			plainTests = append(plainTests, TestMethod{
 				ClassName:   testClass.className,
 				SimpleName:  testClass.simpleName,
 				PackageName: testClass.packageName,
@@ -1283,5 +1522,41 @@ func findTestMethods(classesDir string) ([]TestMethod, error) {
 			})
 		}
 	}
-	return testMethods, nil
+	return plainTests, junitClasses, nil
+}
+
+func classpathHasClass(entries []string, classRelPath string) bool {
+	for _, entry := range entries {
+		if entry == "" {
+			continue
+		}
+		info, err := os.Stat(entry)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			if _, statErr := os.Stat(filepath.Join(entry, filepath.FromSlash(classRelPath))); statErr == nil {
+				return true
+			}
+			continue
+		}
+		if strings.HasSuffix(entry, ".jar") {
+			zipReader, err := zip.OpenReader(entry)
+			if err != nil {
+				continue
+			}
+			found := false
+			for _, zipFile := range zipReader.File {
+				if zipFile.Name == classRelPath {
+					found = true
+					break
+				}
+			}
+			_ = zipReader.Close()
+			if found {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -125,10 +127,10 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		testInputs.Classpath = append(testInputs.Classpath, mainResult.ClassesDir)
 		testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, "main:"+mainResult.BuildKey)
 	}
-	testInputs.Classpath = append(testInputs.Classpath, deps.Classpaths()...)
 	testInputs.Classpath = append(testInputs.Classpath, deps.TestClasspaths()...)
-	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.CacheTokens()...)
+	testInputs.Classpath = append(testInputs.Classpath, deps.Classpaths()...)
 	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.TestCacheTokens()...)
+	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.CacheTokens()...)
 
 	testResult, err := compileSourcesWithInputs(jdk, cacheDir, label+":test", testSources, compileOptions, testInputs, false)
 	if err != nil {
@@ -139,74 +141,145 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, testResult.Diagnostics)
 	}
 
-	allTests, err := findTestMethods(testResult.ClassesDir)
+	plainTests, junitClasses, err := discoverTests(testResult.ClassesDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "ja test: inspect compiled test classes: %v\n", err)
 		return 1
 	}
-	if len(allTests) == 0 {
+	if len(plainTests) == 0 && len(junitClasses) == 0 {
 		writeNoTestsOutput(stdout, asJSON)
 		return 0
 	}
 
-	if filter != "" {
-		matched := 0
-		for _, testCase := range allTests {
+	baseRunClasspath := []string{testResult.ClassesDir}
+	if testResourcesDir := projectResourcesDir(projectDir, "test"); testResourcesDir != "" {
+		baseRunClasspath = append(baseRunClasspath, testResourcesDir)
+	}
+	if hasMain {
+		baseRunClasspath = append(baseRunClasspath, mainResult.ClassesDir)
+	}
+	if mainResourcesDir := projectResourcesDir(projectDir, "main"); mainResourcesDir != "" {
+		baseRunClasspath = append(baseRunClasspath, mainResourcesDir)
+	}
+	baseRunClasspath = append(baseRunClasspath, deps.TestClasspaths()...)
+	baseRunClasspath = append(baseRunClasspath, deps.Classpaths()...)
+
+	runPlain := len(plainTests) > 0
+	runJUnit := len(junitClasses) > 0
+	if runPlain && filter != "" {
+		matchedPlain := 0
+		for _, testCase := range plainTests {
 			if matchesTestFilter(testCase, filter) {
-				matched++
+				matchedPlain++
 			}
 		}
-		if matched == 0 {
-			fmt.Fprintf(stderr, "ja test: no tests matched filter %q\n", filter)
+		if matchedPlain == 0 {
+			if !runJUnit {
+				fmt.Fprintf(stderr, "ja test: no tests matched filter %q\n", filter)
+				return 1
+			}
+			runPlain = false
+		}
+	}
+
+	var runnerDuration time.Duration
+	var runnerLabel string
+	var runDuration time.Duration
+	exitCode := 0
+
+	var junitOutBuf, plainOutBuf bytes.Buffer
+	mergeJSON := asJSON && runJUnit && runPlain
+
+	if runJUnit {
+		if !classpathHasClass(baseRunClasspath, "org/junit/platform/launcher/core/LauncherFactory.class") {
+			fmt.Fprintln(stderr, "ja test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
+			return 1
+		}
+
+		junitRunnerCP, junitRunnerTokens := junitRunnerBuildDeps(deps)
+		junitRunnerInputs := BuildInputs{
+			Classpath:       junitRunnerCP,
+			ClasspathTokens: append([]string{junitRunnerCacheScope}, junitRunnerTokens...),
+		}
+		junitRunnerResult, compileErr := compileSourcesWithInputs(jdk, cacheDir, "ja-junit-runner", junitRunnerSources(), compileOptions, junitRunnerInputs, false)
+		if compileErr != nil {
+			printCompileError(stderr, "test", compileErr)
+			return 1
+		}
+		runnerDuration += junitRunnerResult.Duration
+		runnerLabel = compileModeLabel(junitRunnerResult)
+
+		junitRunCP := append([]string{junitRunnerResult.ClassesDir}, baseRunClasspath...)
+		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, junitRunCP, "__JaJUnitRunner", asJSON, filter)
+		if runPlain {
+			javaArgs = append(javaArgs, "--allow-empty-filter")
+		}
+		javaArgs = append(javaArgs, "--")
+		javaArgs = append(javaArgs, junitClasses...)
+
+		targetStdout := stdout
+		if mergeJSON {
+			targetStdout = &junitOutBuf
+		}
+		start := time.Now()
+		junitExit, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
+		runDuration += time.Since(start)
+		if execErr != nil {
+			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+			return 1
+		}
+		if junitExit != 0 {
+			exitCode = junitExit
+		}
+	}
+
+	if runPlain {
+		runnerSources := generateTestRunnerSources(plainTests)
+		runnerClasspath := make([]string, 0, len(testInputs.Classpath)+1)
+		runnerClasspath = append(runnerClasspath, testResult.ClassesDir)
+		runnerClasspath = append(runnerClasspath, testInputs.Classpath...)
+		runnerInputs := BuildInputs{
+			Classpath:       runnerClasspath,
+			ClasspathTokens: []string{testRunnerCacheScope},
+		}
+
+		runnerResult, compileErr := compileSourcesWithInputs(jdk, cacheDir, "ja-test-runner", runnerSources, compileOptions, runnerInputs, false)
+		if compileErr != nil {
+			printCompileError(stderr, "test", compileErr)
+			return 1
+		}
+		runnerDuration += runnerResult.Duration
+		if runnerLabel == "" {
+			runnerLabel = compileModeLabel(runnerResult)
+		} else {
+			runnerLabel += "+" + compileModeLabel(runnerResult)
+		}
+
+		plainRunCP := append([]string{runnerResult.ClassesDir}, baseRunClasspath...)
+		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, plainRunCP, "__JaTestRunner", asJSON, filter)
+
+		targetStdout := stdout
+		if mergeJSON {
+			targetStdout = &plainOutBuf
+		}
+		start := time.Now()
+		plainExit, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
+		runDuration += time.Since(start)
+		if execErr != nil {
+			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+			return 1
+		}
+		if plainExit != 0 {
+			exitCode = plainExit
+		}
+	}
+
+	if mergeJSON {
+		if mergeErr := writeMergedTestJSON(stdout, junitOutBuf.Bytes(), plainOutBuf.Bytes()); mergeErr != nil {
+			fmt.Fprintf(stderr, "ja test: merge json output: %v\n", mergeErr)
 			return 1
 		}
 	}
-
-	runnerSources := generateTestRunnerSources(allTests)
-	runnerClasspath := make([]string, 0, len(testInputs.Classpath)+1)
-	runnerClasspath = append(runnerClasspath, testResult.ClassesDir)
-	runnerClasspath = append(runnerClasspath, testInputs.Classpath...)
-	runnerInputs := BuildInputs{
-		Classpath:       runnerClasspath,
-		ClasspathTokens: []string{testRunnerCacheScope},
-	}
-
-	runnerResult, err := compileSourcesWithInputs(jdk, cacheDir, "ja-test-runner", runnerSources, compileOptions, runnerInputs, false)
-	if err != nil {
-		printCompileError(stderr, "test", err)
-		return 1
-	}
-
-	runClasspath := []string{runnerResult.ClassesDir, testResult.ClassesDir}
-	if testResourcesDir := projectResourcesDir(projectDir, "test"); testResourcesDir != "" {
-		runClasspath = append(runClasspath, testResourcesDir)
-	}
-	if hasMain {
-		runClasspath = append(runClasspath, mainResult.ClassesDir)
-	}
-	if mainResourcesDir := projectResourcesDir(projectDir, "main"); mainResourcesDir != "" {
-		runClasspath = append(runClasspath, mainResourcesDir)
-	}
-	runClasspath = append(runClasspath, deps.Classpaths()...)
-	runClasspath = append(runClasspath, deps.TestClasspaths()...)
-
-	javaArgs := make([]string, 0, len(jvmArgs)+8)
-	javaArgs = append(javaArgs, "-ea")
-	if compileOptions.EnablePreview {
-		javaArgs = append(javaArgs, "--enable-preview")
-	}
-	javaArgs = append(javaArgs, jvmArgs...)
-	javaArgs = append(javaArgs, "-cp", strings.Join(runClasspath, string(os.PathListSeparator)), "__JaTestRunner")
-	if asJSON {
-		javaArgs = append(javaArgs, "--json")
-	}
-	if filter != "" {
-		javaArgs = append(javaArgs, "--filter", filter)
-	}
-
-	runStart := time.Now()
-	exitCode, err := execJava(jdk.Java, javaArgs, stdin, stdout, stderr)
-	runDuration := time.Since(runStart)
 
 	if showTiming {
 		var parts []string
@@ -217,17 +290,84 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			parts = append(parts, fmt.Sprintf("main %s (%s)", formatDuration(mainResult.Duration), compileModeLabel(mainResult)))
 		}
 		parts = append(parts, fmt.Sprintf("test %s (%s)", formatDuration(testResult.Duration), compileModeLabel(testResult)))
-		parts = append(parts, fmt.Sprintf("runner %s (%s)", formatDuration(runnerResult.Duration), compileModeLabel(runnerResult)))
+		parts = append(parts, fmt.Sprintf("runner %s (%s)", formatDuration(runnerDuration), runnerLabel))
 		parts = append(parts, fmt.Sprintf("run %s", formatDuration(runDuration)))
 		parts = append(parts, fmt.Sprintf("total %s", formatDuration(time.Since(totalStart))))
 		fmt.Fprintf(stderr, "ja: %s\n", strings.Join(parts, ", "))
 	}
 
-	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
-		return 1
-	}
 	return exitCode
+}
+
+func buildTestJVMArgs(compileOptions CompileOptions, jvmArgs []string, classpath []string, mainClass string, asJSON bool, filter string) []string {
+	javaArgs := make([]string, 0, len(jvmArgs)+10)
+	javaArgs = append(javaArgs, "-ea")
+	if compileOptions.EnablePreview {
+		javaArgs = append(javaArgs, "--enable-preview")
+	}
+	javaArgs = append(javaArgs, jvmArgs...)
+	javaArgs = append(javaArgs, "-cp", strings.Join(classpath, string(os.PathListSeparator)), mainClass)
+	if asJSON {
+		javaArgs = append(javaArgs, "--json")
+	}
+	if filter != "" {
+		javaArgs = append(javaArgs, "--filter", filter)
+	}
+	return javaArgs
+}
+
+func junitRunnerBuildDeps(deps ResolvedDeps) (classpath []string, tokens []string) {
+	seen := make(map[string]bool)
+	appendJars := func(entries []DepInfo) {
+		for _, entry := range entries {
+			if entry.ClasspathEntry == "" || !strings.HasSuffix(entry.ClasspathEntry, ".jar") || seen[entry.ClasspathEntry] {
+				continue
+			}
+			seen[entry.ClasspathEntry] = true
+			classpath = append(classpath, entry.ClasspathEntry)
+			if entry.CacheToken != "" {
+				tokens = append(tokens, entry.CacheToken)
+			}
+		}
+	}
+	appendJars(deps.TestEntries)
+	appendJars(deps.Entries)
+	return classpath, tokens
+}
+
+func writeMergedTestJSON(stdout io.Writer, firstRaw, secondRaw []byte) error {
+	type jsonReport struct {
+		Passed     int               `json:"passed"`
+		Failed     int               `json:"failed"`
+		Skipped    int               `json:"skipped,omitempty"`
+		DurationMs float64           `json:"duration_ms"`
+		Tests      []json.RawMessage `json:"tests"`
+	}
+	var merged jsonReport
+	for _, raw := range [][]byte{firstRaw, secondRaw} {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var part jsonReport
+		if err := json.Unmarshal(trimmed, &part); err != nil {
+			return err
+		}
+		merged.Passed += part.Passed
+		merged.Failed += part.Failed
+		merged.Skipped += part.Skipped
+		merged.DurationMs += part.DurationMs
+		merged.Tests = append(merged.Tests, part.Tests...)
+	}
+	if merged.Tests == nil {
+		merged.Tests = []json.RawMessage{}
+	}
+	encoded, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, string(encoded))
+	return err
 }
 
 func writeNoTestsOutput(stdout io.Writer, asJSON bool) {
