@@ -6,7 +6,7 @@ WORKER_SRCS := $(shell find worker/src/main -name '*.java' | sort)
 WORKER_JAR := cli/worker/ja-worker.jar
 JA_BIN := cli/ja
 
-.PHONY: all build worker test install bench clean
+.PHONY: all build worker test install link bench clean
 
 all: build
 
@@ -29,6 +29,11 @@ test: build
 	./$(JA_BIN) test worker
 
 install: build
+	mkdir -p $(HOME)/.local/bin
+	rm -f $(HOME)/.local/bin/ja
+	install -m 755 $(JA_BIN) $(HOME)/.local/bin/ja
+
+link: build
 	mkdir -p $(HOME)/.local/bin
 	ln -sf $(CURDIR)/$(JA_BIN) $(HOME)/.local/bin/ja
 

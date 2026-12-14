@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const jaVersion = "0.3.0"
+var jaVersion = "0.3.0"
 
 type stringSliceFlag []string
 

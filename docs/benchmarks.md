@@ -38,9 +38,45 @@ Because the two versions also compare Spring Boot against plain Java, the startu
 | Steady-state MongoDB GET median | 2.12 ms at 407 req/s | 1.34 ms at 665 req/s | 1.6x faster |
 | Daemon resident memory | 613.8 MiB | 232.0 MiB | 2.6x smaller |
 
-## Local test and architecture rule benchmark
+## Local 469-file production service benchmark
 
-Measured on the same local service with 4 unit tests and 4 hexagonal architecture rules on Temurin JDK 25.0.2, using 2 warmup runs and 5 measured runs per case. Both suites scan the application classes once and cache the parsed result across all 4 architecture rules.
+Measured on the same machine and Temurin JDK 25.0.2 by migrating a private 469-file MongoDB service off Gradle and Spring Boot 4 onto `ja` and plain Java 25 with constructor wiring and direct `mongodb-driver-sync` queries. Both versions serve identical JSON responses across all seven endpoints.
+
+| Metric | Gradle and Spring Boot 4 | ja and plain Java 25 | Ratio |
+| --- | --- | --- | --- |
+| Cold fat JAR startup to first HTTP 200 | 2,569 ms | 391 ms | 6.57x faster |
+| Single-file edit to first HTTP 200 | 2,495 ms | 537 ms | 4.65x faster |
+| Single-file edit to compiled classes | 767 ms | 149 ms | 5.16x faster |
+| Steady-state MongoDB HTTP GET median | 1,483 us | 552 us | 2.68x faster |
+| Live JVM resident memory after load | 452 MiB | 183 MiB | 2.46x smaller |
+| Fat JAR size | 99.8 MiB | 62.7 MiB | 1.59x smaller |
+| Transitive dependency JARs | 185 JARs | 99 JARs | 1.87x fewer |
+
+## Local JUnit 5 versus Stage 1 test benchmark
+
+Measured on Temurin JDK 25.0.2 and a warm Gradle 9.7.1 daemon with `--configuration-cache`, running 10 identical JUnit Jupiter 5.11.4 tests covering `@Test`, `@BeforeEach`, `@ParameterizedTest`, and `@Nested`.
+
+| Metric | Gradle 9.7.1 and JUnit 5 | ja and JUnit 5 | ja and Stage 1 plain |
+| --- | --- | --- | --- |
+| Run tests with code unchanged, fresh test JVM | 907.6 ms | 233.5 ms, 3.89x faster | 36.4 ms, 24.95x faster |
+| Edit 1 test file, compile, and run tests | 936.1 ms | 262.1 ms, 3.57x faster | 48.1 ms, 19.45x faster |
+
+## Three-way ja-arch versus ArchUnit 1.5.1 benchmark
+
+Measured on Temurin JDK 25.0.2 across an anonymized 20-class hexagonal Java 25 service with six identical architecture rules, two warmup runs, and five measured runs. Times are medians in milliseconds.
+
+| Metric | Gradle 9.7.1 and ArchUnit 1.5.1 | ja and ArchUnit 1.5.1 | ja and ja-arch | ja-arch over Gradle | ja-arch over ja and ArchUnit |
+| --- | --- | --- | --- | --- | --- |
+| Unchanged rerun, warm daemons | 1,066.15 ms | 653.73 ms | 60.48 ms | 17.63x faster | 10.81x faster |
+| Edit test, compile, and run 6 rules | 1,004.23 ms | 689.59 ms | 74.01 ms | 13.57x faster | 9.32x faster |
+| In-JVM execution of all 6 rules | 408.00 ms | 454.91 ms | 24.45 ms | 16.69x faster | 18.61x faster |
+| Test dependency footprint | 14 JARs, 6.36 MiB | 15 JARs, 6.20 MiB | 1 file, 18.98 KiB | 343.4x smaller | 334.4x smaller |
+
+When a response DTO leaked a domain enum through a nested field, `ja-arch` with default `includeNested(true)` failed in 35.5 milliseconds and reported all three nested controller return paths. Setting `includeNested(false)` passed in 35.3 milliseconds, and ArchUnit `haveRawReturnType` passed in 979.0 milliseconds without catching the nested leak.
+
+## Earlier local 8-test service benchmark
+
+Measured on the smaller private MongoDB service with 4 unit tests and 4 hexagonal architecture rules on Temurin JDK 25.0.2 using an earlier v0.1.0 revision of `ja-arch` before method-return scanning was added.
 
 | Metric | Gradle, JUnit 5, and ArchUnit 1.5.1 | ja and ja-arch | Ratio |
 | --- | --- | --- | --- |
@@ -50,4 +86,4 @@ Measured on the same local service with 4 unit tests and 4 hexagonal architectur
 | Edit ArchitectureTest and run all 8 tests | 1,405.8 ms | 130.3 ms | 10.8x faster |
 | Edit unit test and run all 8 tests | 1,330.8 ms | 116.3 ms | 11.4x faster |
 | ArchitectureTest inside the JVM | 375.0 ms | 26.6 ms | 14.1x faster |
-| Architecture library size | 4.46 MiB across 5 JARs | 9.8 KiB in 1 source file | 467x smaller |
+| Architecture library size at v0.1.0 | 4.46 MiB across 5 JARs | 9.8 KiB in 1 source file | 467x smaller |

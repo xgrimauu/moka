@@ -49,13 +49,27 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 
 ## Quick start
 
-Install `ja` from source with Go and JDK 17 or newer on your machine:
+Install the latest prebuilt binary on macOS or Linux with no Go toolchain required. Only JDK 17 or newer is needed at runtime, or JDK 25 when using `ja-arch` or `ja-web`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xgrimauu/ja/main/install.sh | sh
+```
+
+The installer detects your OS and CPU architecture, verifies the SHA-256 checksum against `checksums.txt`, and places `ja` in `~/.local/bin/ja`. Set `JA_VERSION=v0.3.0` to pin a release or `JA_INSTALL_DIR=/usr/local/bin` to change the target directory. Make sure `~/.local/bin` is on your `PATH`:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+To build and install from source instead, install Go 1.24 or newer and JDK 17 or newer:
 
 ```sh
 git clone https://github.com/xgrimauu/ja.git
 cd ja
 make install
 ```
+
+`make install` compiles `cli/worker/ja-worker.jar` and `cli/ja` and copies the standalone binary to `~/.local/bin/ja`. Use `make link` if you are developing `ja` itself and want `~/.local/bin/ja` symlinked to `cli/ja`.
 
 Create a project and run it:
 
@@ -135,7 +149,8 @@ Every remote dependency is pinned by commit or URL and SHA-256 in `ja.lock`. `ja
 
 - Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. It never spawns `javac -version`.
 - Compilation and linting run inside a small persistent Java worker over a Unix domain socket, capped at 128 megabytes of heap with automatic idle shutdown. You never pay cold `javac` startup on every edit.
-- `ja test` scans compiled `src/test` bytecode in Go for `void test*()` methods, generates and caches a reflection-free test runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
+- Incremental compilation hashes each class's public bytecode ABI and tracks class dependencies in Go. Method-body edits recompile only the edited file, while public signature changes recompile only affected dependents.
+- `ja test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
 - `ja lint` combines `javac -Xlint` warnings with Java abstract syntax tree rules written against `jdk.compiler` inside the same warm worker.
 - `ja build` outputs one deterministic, self-contained executable fat JAR by default.
 
@@ -230,7 +245,7 @@ The build tool is only half the story. Modern Java already has virtual threads, 
 
 The plan is to grow a small set of explicit, reflection-free Java libraries distributed as pinned Git source packages alongside `ja`:
 
-1. [ja-arch](https://github.com/xgrimauu/ja-arch) enforces hexagonal and package architecture rules in 10 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
+1. [ja-arch](https://github.com/xgrimauu/ja-arch) enforces package, layer, and controller method-return rules including nested response fields in 19 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
 2. [ja-web](https://github.com/xgrimauu/ja-web) provides a zero-dependency, reflection-free JSON web server on `jdk.httpserver` and virtual threads with separated server configuration and domain route declarations.
 3. Small focused packages for outbound HTTP (`ja-http`), compile-time JSON serialization without reflection, explicit SQL, and structured logging will follow the same zero-magic rule.
 4. Editor sync (`ja ide`) will generate IntelliJ and VS Code metadata from `ja.toml` and `ja.lock` without maintaining custom editor plugins.

@@ -18,7 +18,7 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - Keep Go strictly for jobs where native startup or byte throughput matters, including 1 to 5 millisecond command-line startup, SHA-256 caching, lockfiles, parallel downloads, Unix socket communication, and fat JAR zipping. Write Java language analysis such as abstract syntax tree lint rules and test runners in Java inside the persistent worker when ready, because compiled Java bytecode in a warm daemon has near-zero runtime penalty versus Go and direct access to `jdk.compiler`.
 - Keep production Java code and future standard libraries free of runtime reflection, classpath scanning, and runtime bytecode proxies. Reflection does not break `ja` or slow down `javac`, so reflective Maven libraries remain usable on OpenJDK and are audited visibly through `uses_reflection` in `ja.lock` and `ja deps`. Avoiding reflection in production is a startup, simplicity, and GraalVM Native Image preference.
 - Keep the compiler loaded in the small embedded `JaWorker` daemon over Unix domain sockets with a 128-megabyte heap cap and idle shutdown. Never force a cold `javac` startup on every edit, and fall back to direct `javac` when sockets are restricted.
-- Inspect `.class` bytecode in Go through `cli/classfile.go` for main-class detection, reflection auditing, test class discovery, and future public-signature hashing.
+- Inspect `.class` bytecode in Go through `cli/classfile.go` for main-class detection, reflection auditing, test class discovery, and public-signature ABI hashing for incremental compilation.
 - Make outputs atomic and deterministic. Hash inputs with SHA-256, pin remote dependencies in TOML `ja.lock`, commit cache directories by atomic rename, write self-contained deterministic fat JARs by default, keep source directories free of `.class` files, and forward termination signals so child processes never linger.
 - Keep `cli/` lean. Allow only well-maintained, zero-transitive-dependency Go packages such as `github.com/pelletier/go-toml/v2` when replacing a full format parser, and avoid single-implementation interfaces or `Abstract*`, `*Handler`, `*Strategy`, and `*Factory` layers.
 - Measure every build-pipeline claim against Gradle using the pure Java benchmark suite in `bench/` run via `ja run bench`. Never parallelize build benchmark loops with virtual threads, because `JaWorker` locks compilation, Gradle locks project directories, and overlapping suites create processor and disk contention. Use virtual threads in `bench/` only for concurrent HTTP load testing against one running server at a time after pre-warming `HttpClient`.
@@ -48,8 +48,10 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 
 ## Repository map
 
-- `Makefile` builds the precompiled `--release 17` Java worker JAR into `cli/worker/ja-worker.jar`, builds `cli/ja`, runs Go and Java worker tests via `make test`, installs `~/.local/bin/ja`, and runs benchmarks.
-- `worker/` is a flat `--release 17` `ja` project containing `worker/src/main/worker/{JaWorker,LintRunner,LintDiagnostic,LintRule,UnusedImportRule,WildcardImportRule}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
+- `Makefile` builds the precompiled `--release 17` Java worker JAR into `cli/worker/ja-worker.jar`, builds `cli/ja`, runs Go and Java worker tests via `make test`, copies the binary to `~/.local/bin/ja` via `make install`, symlinks `cli/ja` via `make link`, and runs benchmarks.
+- `.github/workflows/release.yml` rebuilds `ja-worker.jar`, runs `make test`, cross-compiles static macOS and Linux binaries on `v*` tags with `jaVersion` stamped via `-ldflags`, generates `checksums.txt`, and publishes GitHub Releases.
+- `install.sh` downloads the matching GitHub Release tarball, verifies its SHA-256 checksum, and installs `ja` to `~/.local/bin/ja`.
+- `worker/` is a flat `--release 17` `ja` project containing `worker/src/main/worker/{JaWorker,LintRunner,LintDiagnostic,ImportChecks}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
 - `cli/` contains the Go module `ja` at version 0.3.0, the embedded precompiled `cli/worker/ja-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/ja`.
 - `cli/main.go` parses `run`, `build`, `test`, `lint`, `init`, `add`, `sync`, `deps`, `daemon`, `clean`, and `version`, wires standard input and output, forwards `SIGINT` and `SIGTERM`, executes `java`, and packages deterministic fat JARs.
 - `cli/test_cmd.go` and `cli/junit_runner.go` implement `ja test` with two-stage cached compilation of `src/main` and `src/test`, Go bytecode discovery strictly in `src/test` for both Stage 1 `void test*()` methods and Stage 2 JUnit 5 classes, cached runner compilation, `-ea` execution, `--filter`, `--json`, and `--timing`.
@@ -59,6 +61,8 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - `cli/maven.go` parses Maven Central POM XML files, parent POM chains, properties, `<dependencyManagement>`, BOM imports, and exclusions, and downloads JARs in parallel.
 - `cli/jdk.go` resolves `JA_JAVA_HOME`, `JAVA_HOME`, or `PATH` and reads the JDK `release` file.
 - `cli/compiler.go` discovers single `.java` files, `src/main` trees, or `src/test` trees, checks the cache, invokes `JaWorker` or direct `javac` with classpaths and processor flags, inspects emitted classes, and commits cache entries.
+- `cli/incremental.go` tracks per-class bytecode ABI hashes and class dependency graphs so method-body edits recompile only the edited file and public signature edits recompile only affected dependents.
+- `cli/integration_test.go` holds offline end-to-end CLI integration tests covering `init`, `add`, `sync`, `deps`, `run`, `build`, `test`, `lint`, `daemon`, `clean`, Maven BOM and resource merging, annotation processor isolation, and incremental ABI cascades.
 - `cli/cache.go` computes the SHA-256 build key across sources, compiler flags, JDK fingerprint, classpath tokens, and processor tokens, and commits cache entries atomically.
 - `cli/daemon.go` extracts embedded `cli/worker/ja-worker.jar` into the cache and manages the persistent `worker.JaWorker` process over a Unix domain socket with base64 single-line framing and a 5-minute idle exit timer.
 - `cli/classfile.go` parses JVM `.class` bytecode in Go to detect main classes, discover `void test*()` methods, and audit `java/lang/reflect/` usage across JARs and compiled directories.
@@ -81,12 +85,13 @@ Measured on macOS Apple Silicon with Temurin JDK 21 and Gradle 9.7.1 against the
 
 - Clean up any `JaWorker` daemon started in Go tests through `t.Cleanup` so `go test` leaves no background processes.
 - Keep `bench/ja-app/src` and `bench/gradle-app/src` identical whenever modifying the benchmark app.
-- `~/.local/bin/ja` symlinks to `cli/ja`, so rebuilding `cli/ja` updates `ja` on `PATH`.
+- `make install` copies `cli/ja` into `~/.local/bin/ja`. Use `make link` while developing `ja` so rebuilding `cli/ja` updates `~/.local/bin/ja` automatically.
 
 ```sh
 make build
 make test
 make install
+make link
 make bench
 ja run bench --single
 ja run bench --gson
