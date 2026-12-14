@@ -55,7 +55,7 @@ Install the latest prebuilt binary on macOS or Linux with no Go toolchain requir
 curl -fsSL https://raw.githubusercontent.com/xgrimauu/ja/main/install.sh | sh
 ```
 
-The installer detects your OS and CPU architecture, verifies the SHA-256 checksum against `checksums.txt`, and places `ja` in `~/.local/bin/ja`. Set `JA_VERSION=v0.3.0` to pin a release or `JA_INSTALL_DIR=/usr/local/bin` to change the target directory. Make sure `~/.local/bin` is on your `PATH`:
+The installer detects your OS and CPU architecture, verifies the SHA-256 checksum against `checksums.txt`, and places `ja` in `~/.local/bin/ja`. The release archive is under 3 MiB compressed and unpacks to a single 7 MiB static binary with `ja-worker.jar` embedded inside. Set `JA_VERSION=v0.3.0` to pin a release or `JA_INSTALL_DIR=/usr/local/bin` to change the target directory. Make sure `~/.local/bin` is on your `PATH`:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"

@@ -4,6 +4,15 @@ Most public Java repositories use Gradle or Maven, Spring Boot, Lombok, Hibernat
 
 This guide overrides those reflexes so you write fast, idiomatic Java 25 code for `ja` repositories without pulling in legacy enterprise boilerplate.
 
+## Installing `ja`
+
+If `ja` is not on `PATH` on a macOS or Linux machine with JDK 17 or newer, install the prebuilt static binary:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xgrimauu/ja/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
 ## First rules when entering a `ja` repository
 
 1. Read `ja.toml` first. It tells you the Java release, main class, dependencies, test dependencies, annotation processors, and lint rules.
