@@ -9,14 +9,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -45,7 +45,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "run":
 		return cmdRun(args[1:], stdin, stdout, stderr)
 	case "build":
-		return cmdBuild(args[1:], stdout, stderr)
+		return cmdBuild(args[1:], stderr)
 	case "test":
 		return cmdTest(args[1:], stdin, stdout, stderr)
 	case "lint":
@@ -129,6 +129,74 @@ Flags for lint:
 `)
 }
 
+func resolveToolchain() (string, JDK, error) {
+	cacheDir, err := resolveCacheDir()
+	if err != nil {
+		return "", JDK{}, err
+	}
+	jdk, err := detectJDK(cacheDir)
+	if err != nil {
+		return "", JDK{}, err
+	}
+	return cacheDir, jdk, nil
+}
+
+func loadProjectDeps(jdk JDK, cacheDir, targetPath string, options *CompileOptions, explicitMain *string) (*Manifest, ResolvedDeps, time.Duration, error) {
+	if !isExistingDir(targetPath) {
+		return nil, ResolvedDeps{}, 0, nil
+	}
+	manifest, hasManifest, err := loadManifest(targetPath)
+	if err != nil || !hasManifest {
+		return nil, ResolvedDeps{}, 0, err
+	}
+	if options.Release == "" && manifest.Java > 0 {
+		options.Release = strconv.Itoa(manifest.Java)
+	}
+	if explicitMain != nil && *explicitMain == "" && manifest.Main != "" {
+		*explicitMain = manifest.Main
+	}
+	depsStart := time.Now()
+	deps, err := resolveProjectDeps(jdk, cacheDir, targetPath, manifest, *options, false)
+	return manifest, deps, time.Since(depsStart), err
+}
+
+func countReflectionDeps(entries []DepInfo) int {
+	count := 0
+	for _, entry := range entries {
+		if entry.UsesReflection {
+			count++
+		}
+	}
+	return count
+}
+
+func reorderFlags(args []string, valueFlags ...string) []string {
+	takesValue := make(map[string]bool, len(valueFlags)*2)
+	for _, flagName := range valueFlags {
+		name := strings.TrimLeft(flagName, "-")
+		takesValue["-"+name] = true
+		takesValue["--"+name] = true
+	}
+	var flags, positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") && takesValue[arg] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+	return append(flags, positional...)
+}
+
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
 	flagSet := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -166,40 +234,16 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja run: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja run: %v\n", err)
 		return 1
 	}
 
-	var deps ResolvedDeps
-	var depsDuration time.Duration
-	if isExistingDir(targetPath) {
-		manifest, hasManifest, err := loadManifest(targetPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "ja run: %v\n", err)
-			return 1
-		}
-		if hasManifest {
-			if options.Release == "" && manifest.Java > 0 {
-				options.Release = strconv.Itoa(manifest.Java)
-			}
-			if explicitMain == "" && manifest.Main != "" {
-				explicitMain = manifest.Main
-			}
-			depsStart := time.Now()
-			deps, err = resolveProjectDeps(jdk, cacheDir, targetPath, manifest, options, false)
-			depsDuration = time.Since(depsStart)
-			if err != nil {
-				printCompileError(stderr, "run", err)
-				return 1
-			}
-		}
+	_, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, targetPath, &options, &explicitMain)
+	if err != nil {
+		printCompileError(stderr, "run", err)
+		return 1
 	}
 
 	compileResult, err := compileTargetWithInputs(jdk, cacheDir, targetPath, options, deps.BuildInputs())
@@ -236,23 +280,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	runDuration := time.Since(runStart)
 
 	if showTiming {
-		if len(deps.AllEntries()) > 0 {
-			fmt.Fprintf(stderr, "ja: deps %s (%d), compile %s (%s), run %s, total %s\n",
-				formatDuration(depsDuration),
-				len(deps.AllEntries()),
-				formatDuration(compileResult.Duration),
-				compileModeLabel(compileResult),
-				formatDuration(runDuration),
-				formatDuration(time.Since(totalStart)),
-			)
-		} else {
-			fmt.Fprintf(stderr, "ja: compile %s (%s), run %s, total %s\n",
-				formatDuration(compileResult.Duration),
-				compileModeLabel(compileResult),
-				formatDuration(runDuration),
-				formatDuration(time.Since(totalStart)),
-			)
-		}
+		printStageTiming(stderr, depsDuration, len(deps.AllEntries()), compileResult, "run", runDuration, time.Since(totalStart))
 	}
 
 	if err != nil {
@@ -262,9 +290,9 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
-func cmdBuild(args []string, stdout, stderr io.Writer) int {
+func cmdBuild(args []string, stderr io.Writer) int {
 	totalStart := time.Now()
-	reorderedArgs := reorderBuildArgs(args)
+	reorderedArgs := reorderFlags(args, "o", "release", "main")
 
 	flagSet := flag.NewFlagSet("build", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
@@ -299,42 +327,16 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 		targetPath = positionalArgs[0]
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja build: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja build: %v\n", err)
 		return 1
 	}
 
-	var manifest *Manifest
-	var deps ResolvedDeps
-	var depsDuration time.Duration
-	if isExistingDir(targetPath) {
-		loadedManifest, hasManifest, err := loadManifest(targetPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "ja build: %v\n", err)
-			return 1
-		}
-		if hasManifest {
-			manifest = loadedManifest
-			if options.Release == "" && loadedManifest.Java > 0 {
-				options.Release = strconv.Itoa(loadedManifest.Java)
-			}
-			if explicitMain == "" && loadedManifest.Main != "" {
-				explicitMain = loadedManifest.Main
-			}
-			depsStart := time.Now()
-			deps, err = resolveProjectDeps(jdk, cacheDir, targetPath, loadedManifest, options, false)
-			depsDuration = time.Since(depsStart)
-			if err != nil {
-				printCompileError(stderr, "build", err)
-				return 1
-			}
-		}
+	manifest, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, targetPath, &options, &explicitMain)
+	if err != nil {
+		printCompileError(stderr, "build", err)
+		return 1
 	}
 
 	compileResult, err := compileTargetWithInputs(jdk, cacheDir, targetPath, options, deps.BuildInputs())
@@ -385,31 +387,27 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	packDuration := time.Since(packStart)
 
 	if showTiming {
-		if len(deps.AllEntries()) > 0 {
-			fmt.Fprintf(stderr, "ja: deps %s (%d), compile %s (%s), output %s, total %s\n",
-				formatDuration(depsDuration),
-				len(deps.AllEntries()),
-				formatDuration(compileResult.Duration),
-				compileModeLabel(compileResult),
-				formatDuration(packDuration),
-				formatDuration(time.Since(totalStart)),
-			)
-		} else {
-			fmt.Fprintf(stderr, "ja: compile %s (%s), output %s, total %s\n",
-				formatDuration(compileResult.Duration),
-				compileModeLabel(compileResult),
-				formatDuration(packDuration),
-				formatDuration(time.Since(totalStart)),
-			)
-		}
+		printStageTiming(stderr, depsDuration, len(deps.AllEntries()), compileResult, "output", packDuration, time.Since(totalStart))
 	}
 
-	_ = stdout
 	return 0
 }
 
+func printStageTiming(stderr io.Writer, depsDuration time.Duration, depCount int, compileResult CompileResult, stageLabel string, stageDuration, totalDuration time.Duration) {
+	var parts []string
+	if depCount > 0 {
+		parts = append(parts, fmt.Sprintf("deps %s (%d)", formatDuration(depsDuration), depCount))
+	}
+	parts = append(parts,
+		fmt.Sprintf("compile %s (%s)", formatDuration(compileResult.Duration), compileModeLabel(compileResult)),
+		fmt.Sprintf("%s %s", stageLabel, formatDuration(stageDuration)),
+		fmt.Sprintf("total %s", formatDuration(totalDuration)),
+	)
+	fmt.Fprintf(stderr, "ja: %s\n", strings.Join(parts, ", "))
+}
+
 func cmdLint(args []string, stdout, stderr io.Writer) int {
-	reorderedArgs := reorderLintArgs(args)
+	reorderedArgs := reorderFlags(args, "file", "release")
 	flagSet := flag.NewFlagSet("lint", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
 
@@ -448,12 +446,7 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja lint: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja lint: %v\n", err)
 		return 1
@@ -506,33 +499,6 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
-}
-
-func reorderLintArgs(args []string) []string {
-	valueFlags := map[string]bool{
-		"-file":     true,
-		"--file":    true,
-		"-release":  true,
-		"--release": true,
-	}
-	var flags, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			positional = append(positional, arg)
-		}
-	}
-	return append(flags, positional...)
 }
 
 func cmdInit(args []string, stdout, stderr io.Writer) int {
@@ -618,7 +584,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdAdd(args []string, stdout, stderr io.Writer) int {
-	reorderedArgs := reorderAddArgs(args)
+	reorderedArgs := reorderFlags(args, "name")
 	flagSet := flag.NewFlagSet("add", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
 
@@ -668,8 +634,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 	}
 
 	var section, entryKey, entryValue, addedLabel string
-	switch {
-	case asProcessor:
+	if asProcessor {
 		if manifest.Processors == nil {
 			manifest.Processors = make(map[string]string)
 		}
@@ -703,12 +668,18 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 			section, entryKey, entryValue = "processors", mavenCoord.GA(), mavenCoord.Version
 			addedLabel = "processor " + mavenCoord.String()
 		}
-
-	case asTest:
-		if manifest.Test.Dependencies == nil {
-			manifest.Test.Dependencies = make(map[string]string)
+	} else {
+		depsMapPtr := &manifest.Dependencies
+		mavenMapPtr := &manifest.Maven
+		depsSection, mavenSection, labelPrefix := "dependencies", "maven", ""
+		if asTest {
+			depsMapPtr = &manifest.Test.Dependencies
+			mavenMapPtr = &manifest.Test.Maven
+			depsSection, mavenSection, labelPrefix = "test.dependencies", "test.maven", "test "
 		}
-		if isLocalDepSpec(workingDir, spec) {
+
+		switch {
+		case isLocalDepSpec(workingDir, spec):
 			localPath := resolveLocalPath(workingDir, spec)
 			if _, err := os.Stat(localPath); err != nil {
 				fmt.Fprintf(stderr, "ja add: %v\n", err)
@@ -724,22 +695,27 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 					alias = strings.TrimSuffix(filepath.Base(localPath), ".jar")
 				}
 			}
-			manifest.Test.Dependencies[alias] = spec
-			section, entryKey, entryValue = "test.dependencies", alias, spec
-			addedLabel = "test " + alias + " -> " + spec
-		} else if looksLikeMavenSpec(spec) {
+			if *depsMapPtr == nil {
+				*depsMapPtr = make(map[string]string)
+			}
+			(*depsMapPtr)[alias] = spec
+			section, entryKey, entryValue = depsSection, alias, spec
+			addedLabel = labelPrefix + alias + " -> " + spec
+
+		case looksLikeMavenSpec(spec):
 			mavenCoord, err := parseMavenCoord(spec)
 			if err != nil {
 				fmt.Fprintf(stderr, "ja add: %v\n", err)
 				return 1
 			}
-			if manifest.Test.Maven == nil {
-				manifest.Test.Maven = make(map[string]string)
+			if *mavenMapPtr == nil {
+				*mavenMapPtr = make(map[string]string)
 			}
-			manifest.Test.Maven[mavenCoord.GA()] = mavenCoord.Version
-			section, entryKey, entryValue = "test.maven", mavenCoord.GA(), mavenCoord.Version
-			addedLabel = "test " + mavenCoord.String()
-		} else {
+			(*mavenMapPtr)[mavenCoord.GA()] = mavenCoord.Version
+			section, entryKey, entryValue = mavenSection, mavenCoord.GA(), mavenCoord.Version
+			addedLabel = labelPrefix + mavenCoord.String()
+
+		default:
 			gitSpec, err := parseGitSpec(spec)
 			if err != nil {
 				fmt.Fprintf(stderr, "ja add: %v\n", err)
@@ -748,62 +724,13 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 			if alias == "" {
 				alias = strings.TrimSuffix(filepath.Base(normalizeGitRepoKey(gitSpec.URL)), ".git")
 			}
-			manifest.Test.Dependencies[alias] = spec
-			section, entryKey, entryValue = "test.dependencies", alias, spec
-			addedLabel = "test " + alias + " -> " + spec
-		}
-
-	case isLocalDepSpec(workingDir, spec):
-		localPath := resolveLocalPath(workingDir, spec)
-		if _, err := os.Stat(localPath); err != nil {
-			fmt.Fprintf(stderr, "ja add: %v\n", err)
-			return 1
-		}
-		if alias == "" {
-			if isExistingDir(localPath) {
-				if subManifest, ok, _ := loadManifest(localPath); ok && subManifest.Name != "" {
-					alias = subManifest.Name
-				}
+			if *depsMapPtr == nil {
+				*depsMapPtr = make(map[string]string)
 			}
-			if alias == "" {
-				alias = strings.TrimSuffix(filepath.Base(localPath), ".jar")
-			}
+			(*depsMapPtr)[alias] = spec
+			section, entryKey, entryValue = depsSection, alias, spec
+			addedLabel = labelPrefix + alias + " -> " + spec
 		}
-		if manifest.Dependencies == nil {
-			manifest.Dependencies = make(map[string]string)
-		}
-		manifest.Dependencies[alias] = spec
-		section, entryKey, entryValue = "dependencies", alias, spec
-		addedLabel = alias + " -> " + spec
-
-	case looksLikeMavenSpec(spec):
-		mavenCoord, err := parseMavenCoord(spec)
-		if err != nil {
-			fmt.Fprintf(stderr, "ja add: %v\n", err)
-			return 1
-		}
-		if manifest.Maven == nil {
-			manifest.Maven = make(map[string]string)
-		}
-		manifest.Maven[mavenCoord.GA()] = mavenCoord.Version
-		section, entryKey, entryValue = "maven", mavenCoord.GA(), mavenCoord.Version
-		addedLabel = mavenCoord.String()
-
-	default:
-		gitSpec, err := parseGitSpec(spec)
-		if err != nil {
-			fmt.Fprintf(stderr, "ja add: %v\n", err)
-			return 1
-		}
-		if alias == "" {
-			alias = strings.TrimSuffix(filepath.Base(normalizeGitRepoKey(gitSpec.URL)), ".git")
-		}
-		if manifest.Dependencies == nil {
-			manifest.Dependencies = make(map[string]string)
-		}
-		manifest.Dependencies[alias] = spec
-		section, entryKey, entryValue = "dependencies", alias, spec
-		addedLabel = alias + " -> " + spec
 	}
 
 	if err := upsertManifestEntry(workingDir, section, entryKey, entryValue); err != nil {
@@ -811,13 +738,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		restore()
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		restore()
 		fmt.Fprintf(stderr, "ja add: %v\n", err)
@@ -836,13 +757,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 	}
 
 	allDeps := deps.AllEntries()
-	reflectionCount := 0
-	for _, entry := range allDeps {
-		if entry.UsesReflection {
-			reflectionCount++
-		}
-	}
-	fmt.Fprintf(stdout, "added %s (%d resolved dependencies, %d using java.lang.reflect)\n", addedLabel, len(allDeps), reflectionCount)
+	fmt.Fprintf(stdout, "added %s (%d resolved dependencies, %d using java.lang.reflect)\n", addedLabel, len(allDeps), countReflectionDeps(allDeps))
 	return 0
 }
 
@@ -854,27 +769,6 @@ func looksLikeMavenSpec(spec string) bool {
 		return false
 	}
 	return strings.Count(spec, ":") == 2
-}
-
-func reorderAddArgs(args []string) []string {
-	var flags, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && (arg == "-name" || arg == "--name") && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			positional = append(positional, arg)
-		}
-	}
-	return append(flags, positional...)
 }
 
 func cmdSync(args []string, stdout, stderr io.Writer) int {
@@ -897,12 +791,7 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja sync: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja sync: %v\n", err)
 		return 1
@@ -919,13 +808,7 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 	}
 
 	allDeps := deps.AllEntries()
-	reflectionCount := 0
-	for _, entry := range allDeps {
-		if entry.UsesReflection {
-			reflectionCount++
-		}
-	}
-	fmt.Fprintf(stdout, "synced %d dependencies (%d using java.lang.reflect)\n", len(allDeps), reflectionCount)
+	fmt.Fprintf(stdout, "synced %d dependencies (%d using java.lang.reflect)\n", len(allDeps), countReflectionDeps(allDeps))
 	return 0
 }
 
@@ -935,15 +818,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 	var asJSON bool
 	flagSet.BoolVar(&asJSON, "json", false, "output dependencies as JSON")
 
-	var flags, positional []string
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-		} else {
-			positional = append(positional, arg)
-		}
-	}
-	if err := flagSet.Parse(append(flags, positional...)); err != nil {
+	if err := flagSet.Parse(reorderFlags(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -968,12 +843,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja deps: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja deps: %v\n", err)
 		return 1
@@ -1036,12 +906,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja daemon: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja daemon: %v\n", err)
 		return 1
@@ -1171,33 +1036,15 @@ func execJava(javaBin string, args []string, stdin io.Reader, stdout, stderr io.
 	return 1, err
 }
 
-func reorderBuildArgs(args []string) []string {
-	valueFlags := map[string]bool{
-		"-o":        true,
-		"--o":       true,
-		"-release":  true,
-		"--release": true,
-		"-main":     true,
-		"--main":    true,
+func formatMergedProperties[V any](propsMap map[string]V, format func(V) string) []byte {
+	var builder strings.Builder
+	for _, key := range slices.Sorted(maps.Keys(propsMap)) {
+		builder.WriteString(key)
+		builder.WriteByte('=')
+		builder.WriteString(format(propsMap[key]))
+		builder.WriteByte('\n')
 	}
-	var flags, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			positional = append(positional, arg)
-		}
-	}
-	return append(flags, positional...)
+	return []byte(builder.String())
 }
 
 func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []string, mainClass string) error {
@@ -1367,34 +1214,14 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		mergedMeta[metaName] = []byte(strings.Join(lines, "\n") + "\n")
 	}
 	for metaName, propsMap := range commaProps {
-		keys := make([]string, 0, len(propsMap))
-		for key := range propsMap {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		var builder strings.Builder
-		for _, key := range keys {
-			builder.WriteString(key)
-			builder.WriteByte('=')
-			builder.WriteString(strings.Join(propsMap[key], ","))
-			builder.WriteByte('\n')
-		}
-		mergedMeta[metaName] = []byte(builder.String())
+		mergedMeta[metaName] = formatMergedProperties(propsMap, func(values []string) string {
+			return strings.Join(values, ",")
+		})
 	}
 	for metaName, propsMap := range plainProps {
-		keys := make([]string, 0, len(propsMap))
-		for key := range propsMap {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		var builder strings.Builder
-		for _, key := range keys {
-			builder.WriteString(key)
-			builder.WriteByte('=')
-			builder.WriteString(propsMap[key])
-			builder.WriteByte('\n')
-		}
-		mergedMeta[metaName] = []byte(builder.String())
+		mergedMeta[metaName] = formatMergedProperties(propsMap, func(value string) string {
+			return value
+		})
 	}
 
 	tempFile, err := os.CreateTemp(filepath.Dir(jarPath), ".ja-jar-*.tmp")
@@ -1472,12 +1299,7 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		return err
 	}
 
-	appNames := make([]string, 0, len(appEntries))
-	for name := range appEntries {
-		appNames = append(appNames, name)
-	}
-	sort.Strings(appNames)
-	for _, name := range appNames {
+	for _, name := range slices.Sorted(maps.Keys(appEntries)) {
 		if err := writeStoredFile(name, appEntries[name]); err != nil {
 			return err
 		}
@@ -1539,12 +1361,7 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		}
 	}
 
-	metaNames := make([]string, 0, len(mergedMeta))
-	for name := range mergedMeta {
-		metaNames = append(metaNames, name)
-	}
-	sort.Strings(metaNames)
-	for _, name := range metaNames {
+	for _, name := range slices.Sorted(maps.Keys(mergedMeta)) {
 		if err := writeStoredFile(name, mergedMeta[name]); err != nil {
 			return err
 		}
@@ -1704,10 +1521,6 @@ func copyClassesDir(srcDir, dstDir string) error {
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
 	}
-	type copyJob struct {
-		src string
-		dst string
-	}
 	var jobs []copyJob
 	err := filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1727,49 +1540,10 @@ func copyClassesDir(srcDir, dstDir string) error {
 		jobs = append(jobs, copyJob{src: path, dst: target})
 		return nil
 	})
-	if err != nil || len(jobs) == 0 {
+	if err != nil {
 		return err
 	}
-
-	workers := 8
-	if len(jobs) < workers {
-		workers = len(jobs)
-	}
-	jobsCh := make(chan copyJob, len(jobs))
-	for _, job := range jobs {
-		jobsCh <- job
-	}
-	close(jobsCh)
-
-	var (
-		waitGroup sync.WaitGroup
-		errMutex  sync.Mutex
-		firstErr  error
-	)
-	for i := 0; i < workers; i++ {
-		waitGroup.Add(1)
-		go func() {
-			defer waitGroup.Done()
-			for job := range jobsCh {
-				errMutex.Lock()
-				failed := firstErr != nil
-				errMutex.Unlock()
-				if failed {
-					return
-				}
-				if err := copySingleFile(job.src, job.dst); err != nil {
-					errMutex.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMutex.Unlock()
-					return
-				}
-			}
-		}()
-	}
-	waitGroup.Wait()
-	return firstErr
+	return runCopyJobsParallel(jobs)
 }
 
 func printCompileError(stderr io.Writer, subcommand string, err error) {

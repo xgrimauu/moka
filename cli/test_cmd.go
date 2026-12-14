@@ -7,9 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +19,7 @@ const testRunnerCacheScope = "scope:test-runner-v1"
 
 func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
-	reordered := reorderTestArgs(args)
+	reordered := reorderFlags(args, "filter", "release", "jvm-arg")
 
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
@@ -69,35 +70,16 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	cacheDir, err := resolveCacheDir()
-	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
-		return 1
-	}
-	jdk, err := detectJDK(cacheDir)
+	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		fmt.Fprintf(stderr, "ja test: %v\n", err)
 		return 1
 	}
 
-	var deps ResolvedDeps
-	var depsDuration time.Duration
-	manifest, hasManifest, err := loadManifest(projectDir)
+	_, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, projectDir, &compileOptions, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
+		printCompileError(stderr, "test", err)
 		return 1
-	}
-	if hasManifest {
-		if compileOptions.Release == "" && manifest.Java > 0 {
-			compileOptions.Release = strconv.Itoa(manifest.Java)
-		}
-		depsStart := time.Now()
-		deps, err = resolveProjectDeps(jdk, cacheDir, projectDir, manifest, compileOptions, false)
-		depsDuration = time.Since(depsStart)
-		if err != nil {
-			printCompileError(stderr, "test", err)
-			return 1
-		}
 	}
 
 	mainSources, label, hasMain, err := collectMainSourcesIfPresent(projectDir)
@@ -190,6 +172,36 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var junitOutBuf, plainOutBuf bytes.Buffer
 	mergeJSON := asJSON && runJUnit && runPlain
 
+	runRunner := func(name string, sources []sourceFile, inputs BuildInputs, mainClass string, extraArgs []string, targetStdout io.Writer) bool {
+		result, compileErr := compileSourcesWithInputs(jdk, cacheDir, name, sources, compileOptions, inputs, false)
+		if compileErr != nil {
+			printCompileError(stderr, "test", compileErr)
+			return false
+		}
+		runnerDuration += result.Duration
+		if runnerLabel == "" {
+			runnerLabel = compileModeLabel(result)
+		} else {
+			runnerLabel += "+" + compileModeLabel(result)
+		}
+
+		runCP := append([]string{result.ClassesDir}, baseRunClasspath...)
+		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, runCP, mainClass, asJSON, filter)
+		javaArgs = append(javaArgs, extraArgs...)
+
+		start := time.Now()
+		code, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
+		runDuration += time.Since(start)
+		if execErr != nil {
+			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+			return false
+		}
+		if code != 0 {
+			exitCode = code
+		}
+		return true
+	}
+
 	if runJUnit {
 		if !classpathHasClass(baseRunClasspath, "org/junit/platform/launcher/core/LauncherFactory.class") {
 			fmt.Fprintln(stderr, "ja test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
@@ -201,76 +213,32 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Classpath:       junitRunnerCP,
 			ClasspathTokens: append([]string{junitRunnerCacheScope}, junitRunnerTokens...),
 		}
-		junitRunnerResult, compileErr := compileSourcesWithInputs(jdk, cacheDir, "ja-junit-runner", junitRunnerSources(), compileOptions, junitRunnerInputs, false)
-		if compileErr != nil {
-			printCompileError(stderr, "test", compileErr)
-			return 1
-		}
-		runnerDuration += junitRunnerResult.Duration
-		runnerLabel = compileModeLabel(junitRunnerResult)
-
-		junitRunCP := append([]string{junitRunnerResult.ClassesDir}, baseRunClasspath...)
-		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, junitRunCP, "__JaJUnitRunner", asJSON, filter)
+		var extraArgs []string
 		if runPlain {
-			javaArgs = append(javaArgs, "--allow-empty-filter")
+			extraArgs = append(extraArgs, "--allow-empty-filter")
 		}
-		javaArgs = append(javaArgs, "--")
-		javaArgs = append(javaArgs, junitClasses...)
-
+		extraArgs = append(extraArgs, "--")
+		extraArgs = append(extraArgs, junitClasses...)
 		targetStdout := stdout
 		if mergeJSON {
 			targetStdout = &junitOutBuf
 		}
-		start := time.Now()
-		junitExit, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
-		runDuration += time.Since(start)
-		if execErr != nil {
-			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+		if !runRunner("ja-junit-runner", junitRunnerSources(), junitRunnerInputs, "__JaJUnitRunner", extraArgs, targetStdout) {
 			return 1
-		}
-		if junitExit != 0 {
-			exitCode = junitExit
 		}
 	}
 
 	if runPlain {
-		runnerSources := generateTestRunnerSources(plainTests)
-		runnerClasspath := make([]string, 0, len(testInputs.Classpath)+1)
-		runnerClasspath = append(runnerClasspath, testResult.ClassesDir)
-		runnerClasspath = append(runnerClasspath, testInputs.Classpath...)
 		runnerInputs := BuildInputs{
-			Classpath:       runnerClasspath,
+			Classpath:       append([]string{testResult.ClassesDir}, testInputs.Classpath...),
 			ClasspathTokens: []string{testRunnerCacheScope},
 		}
-
-		runnerResult, compileErr := compileSourcesWithInputs(jdk, cacheDir, "ja-test-runner", runnerSources, compileOptions, runnerInputs, false)
-		if compileErr != nil {
-			printCompileError(stderr, "test", compileErr)
-			return 1
-		}
-		runnerDuration += runnerResult.Duration
-		if runnerLabel == "" {
-			runnerLabel = compileModeLabel(runnerResult)
-		} else {
-			runnerLabel += "+" + compileModeLabel(runnerResult)
-		}
-
-		plainRunCP := append([]string{runnerResult.ClassesDir}, baseRunClasspath...)
-		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, plainRunCP, "__JaTestRunner", asJSON, filter)
-
 		targetStdout := stdout
 		if mergeJSON {
 			targetStdout = &plainOutBuf
 		}
-		start := time.Now()
-		plainExit, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
-		runDuration += time.Since(start)
-		if execErr != nil {
-			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+		if !runRunner("ja-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__JaTestRunner", nil, targetStdout) {
 			return 1
-		}
-		if plainExit != 0 {
-			exitCode = plainExit
 		}
 	}
 
@@ -386,35 +354,6 @@ func matchesTestFilter(testCase TestMethod, filter string) bool {
 		strings.Contains(testCase.ClassName+"."+testCase.MethodName, filter)
 }
 
-func reorderTestArgs(args []string) []string {
-	valueFlags := map[string]bool{
-		"-filter":   true,
-		"--filter":  true,
-		"-release":  true,
-		"--release": true,
-		"-jvm-arg":  true,
-		"--jvm-arg": true,
-	}
-	var flags, positional []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			positional = append(positional, arg)
-		}
-	}
-	return append(flags, positional...)
-}
-
 func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 	type bridgeCall struct {
 		idx int
@@ -440,13 +379,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 
 	var files []sourceFile
 
-	packages := make([]string, 0, len(packageCalls))
-	for packageName := range packageCalls {
-		packages = append(packages, packageName)
-	}
-	sort.Strings(packages)
-
-	for _, packageName := range packages {
+	for _, packageName := range slices.Sorted(maps.Keys(packageCalls)) {
 		var bridgeBuilder strings.Builder
 		bridgeBuilder.WriteString("package ")
 		bridgeBuilder.WriteString(packageName)
@@ -484,26 +417,6 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             this.className = className;
             this.methodName = methodName;
             this.action = action;
-        }
-    }
-
-    private static final class __JaResult {
-        final java.lang.String className;
-        final java.lang.String methodName;
-        final boolean passed;
-        final long durationNanos;
-        final java.lang.String error;
-        final java.lang.String location;
-        final java.util.List<java.lang.String> stack;
-
-        __JaResult(java.lang.String className, java.lang.String methodName, boolean passed, long durationNanos, java.lang.String error, java.lang.String location, java.util.List<java.lang.String> stack) {
-            this.className = className;
-            this.methodName = methodName;
-            this.passed = passed;
-            this.durationNanos = durationNanos;
-            this.error = error;
-            this.location = location;
-            this.stack = stack;
         }
     }
 
@@ -561,36 +474,23 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 
             if (caught == null) {
                 passed++;
-                results.add(new __JaResult(testCase.className, testCase.methodName, true, elapsed, null, null, null));
+                results.add(new __JaResult(testCase.className, testCase.methodName, "pass", elapsed, null, null, null));
                 if (!asJson) {
                     output.println("PASS " + testCase.className + "#" + testCase.methodName + " (" + formatMs(elapsed) + ")");
                 }
             } else {
                 failed++;
                 java.lang.String errorText = formatError(caught);
-                java.util.List<java.lang.String> stack = filterStack(caught);
-                java.lang.String location = findLocation(caught, testCase.className);
-                results.add(new __JaResult(testCase.className, testCase.methodName, false, elapsed, errorText, location, stack));
+                java.util.List<java.lang.String> stack = filterStack(caught, false);
+                java.lang.String location = findLocation(caught, testCase.className, false);
+                results.add(new __JaResult(testCase.className, testCase.methodName, "fail", elapsed, errorText, location, stack));
                 if (!asJson) {
-                    output.println("FAIL " + testCase.className + "#" + testCase.methodName + " (" + formatMs(elapsed) + "): " + errorText);
-                    for (int j = 0; j < stack.size(); j++) {
-                        output.println("    at " + stack.get(j));
-                    }
-                    java.lang.Throwable cause = caught.getCause();
-                    if (cause != null && cause != caught) {
-                        output.println("    Caused by: " + formatError(cause));
-                    }
+                    printFailure(output, testCase.className, testCase.methodName, elapsed, errorText, stack, caught);
                 }
             }
         }
 
-        if (asJson) {
-            output.println(formatJson(passed, failed, totalTestNanos, results));
-        } else {
-            output.println();
-            output.println(passed + " passed, " + failed + " failed (" + formatMs(totalTestNanos) + ")");
-        }
-        output.flush();
+        printSummary(output, asJson, passed, failed, 0, totalTestNanos, results);
         if (failed > 0) {
             java.lang.System.exit(1);
         }
@@ -602,6 +502,86 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         }
         return (className + "#" + methodName).contains(filter) || (className + "." + methodName).contains(filter);
     }
+`)
+	runnerBuilder.WriteString(testRunnerReportJava)
+	runnerBuilder.WriteString("}\n")
+
+	files = append(files, sourceFile{
+		RelPath: "__JaTestRunner.java",
+		Bytes:   []byte(runnerBuilder.String()),
+	})
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].RelPath < files[j].RelPath
+	})
+	return files
+}
+
+const testRunnerReportJava = `
+    private static final class __JaResult {
+        final java.lang.String className;
+        final java.lang.String methodName;
+        final java.lang.String status;
+        final long durationNanos;
+        final java.lang.String error;
+        final java.lang.String location;
+        final java.util.List<java.lang.String> stack;
+
+        __JaResult(
+                java.lang.String className,
+                java.lang.String methodName,
+                java.lang.String status,
+                long durationNanos,
+                java.lang.String error,
+                java.lang.String location,
+                java.util.List<java.lang.String> stack) {
+            this.className = className;
+            this.methodName = methodName;
+            this.status = status;
+            this.durationNanos = durationNanos;
+            this.error = error;
+            this.location = location;
+            this.stack = stack;
+        }
+    }
+
+    private static void printFailure(
+            java.io.PrintStream output,
+            java.lang.String className,
+            java.lang.String methodName,
+            long elapsedNanos,
+            java.lang.String errorText,
+            java.util.List<java.lang.String> stack,
+            java.lang.Throwable caught) {
+        output.println("FAIL " + className + "#" + methodName + " (" + formatMs(elapsedNanos) + "): " + errorText);
+        for (int j = 0; j < stack.size(); j++) {
+            output.println("    at " + stack.get(j));
+        }
+        java.lang.Throwable cause = caught.getCause();
+        if (cause != null && cause != caught) {
+            output.println("    Caused by: " + formatError(cause));
+        }
+    }
+
+    private static void printSummary(
+            java.io.PrintStream output,
+            boolean asJson,
+            int passed,
+            int failed,
+            int skipped,
+            long totalNanos,
+            java.util.List<__JaResult> results) {
+        if (asJson) {
+            output.println(formatJson(passed, failed, skipped, totalNanos, results));
+        } else {
+            output.println();
+            if (skipped > 0) {
+                output.println(passed + " passed, " + failed + " failed, " + skipped + " skipped (" + formatMs(totalNanos) + ")");
+            } else {
+                output.println(passed + " passed, " + failed + " failed (" + formatMs(totalNanos) + ")");
+            }
+        }
+        output.flush();
+    }
 
     private static java.lang.String formatError(java.lang.Throwable throwable) {
         java.lang.String message = throwable.getMessage();
@@ -611,19 +591,29 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         return throwable.getClass().getName() + ": " + message;
     }
 
-    private static boolean isRunnerFrame(java.lang.String className) {
+    private static boolean isRunnerFrame(java.lang.String className, boolean junitMode) {
+        if (junitMode) {
+            return "__JaJUnitRunner".equals(className)
+                    || className.startsWith("__JaJUnitRunner$")
+                    || className.startsWith("org.junit.platform.")
+                    || className.startsWith("org.junit.jupiter.engine.")
+                    || className.startsWith("org.junit.jupiter.api.Assertion")
+                    || className.startsWith("org.junit.jupiter.api.Assertions")
+                    || className.startsWith("jdk.internal.reflect.")
+                    || className.startsWith("java.lang.reflect.");
+        }
         return "__JaTestRunner".equals(className)
-            || className.startsWith("__JaTestRunner$")
-            || "__JaTestBridge".equals(className)
-            || className.endsWith(".__JaTestBridge");
+                || className.startsWith("__JaTestRunner$")
+                || "__JaTestBridge".equals(className)
+                || className.endsWith(".__JaTestBridge");
     }
 
-    private static java.util.List<java.lang.String> filterStack(java.lang.Throwable throwable) {
+    private static java.util.List<java.lang.String> filterStack(java.lang.Throwable throwable, boolean junitMode) {
         java.lang.StackTraceElement[] stackTrace = throwable.getStackTrace();
         java.util.List<java.lang.String> filteredFrames = new java.util.ArrayList<java.lang.String>();
         for (int i = 0; i < stackTrace.length && filteredFrames.size() < 12; i++) {
             java.lang.StackTraceElement stackFrame = stackTrace[i];
-            if (isRunnerFrame(stackFrame.getClassName())) {
+            if (isRunnerFrame(stackFrame.getClassName(), junitMode)) {
                 continue;
             }
             filteredFrames.add(stackFrame.toString());
@@ -631,12 +621,12 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         return filteredFrames;
     }
 
-    private static java.lang.String findLocation(java.lang.Throwable throwable, java.lang.String testClass) {
+    private static java.lang.String findLocation(java.lang.Throwable throwable, java.lang.String testClass, boolean junitMode) {
         java.lang.StackTraceElement[] stackTrace = throwable.getStackTrace();
         java.lang.String fallback = null;
         for (int i = 0; i < stackTrace.length; i++) {
             java.lang.StackTraceElement stackFrame = stackTrace[i];
-            if (isRunnerFrame(stackFrame.getClassName())) {
+            if (isRunnerFrame(stackFrame.getClassName(), junitMode)) {
                 continue;
             }
             java.lang.String fileName = stackFrame.getFileName();
@@ -672,90 +662,84 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         return value < 10L ? "0" + value : java.lang.Long.toString(value);
     }
 
-    private static java.lang.String formatJson(int passed, int failed, long totalNanos, java.util.List<__JaResult> results) {
-        java.lang.StringBuilder stringBuilder = new java.lang.StringBuilder();
-        stringBuilder.append("{\n");
-        stringBuilder.append("  \"passed\": ").append(passed).append(",\n");
-        stringBuilder.append("  \"failed\": ").append(failed).append(",\n");
-        stringBuilder.append("  \"duration_ms\": ").append(formatDecimal2(totalNanos)).append(",\n");
-        stringBuilder.append("  \"tests\": [");
+    private static java.lang.String formatJson(int passed, int failed, int skipped, long totalNanos, java.util.List<__JaResult> results) {
+        java.lang.StringBuilder builder = new java.lang.StringBuilder();
+        builder.append("{\n");
+        builder.append("  \"passed\": ").append(passed).append(",\n");
+        builder.append("  \"failed\": ").append(failed).append(",\n");
+        if (skipped > 0) {
+            builder.append("  \"skipped\": ").append(skipped).append(",\n");
+        }
+        builder.append("  \"duration_ms\": ").append(formatDecimal2(totalNanos)).append(",\n");
+        builder.append("  \"tests\": [");
         for (int i = 0; i < results.size(); i++) {
             __JaResult result = results.get(i);
             if (i > 0) {
-                stringBuilder.append(",");
+                builder.append(",");
             }
-            stringBuilder.append("\n    {\n");
-            stringBuilder.append("      \"class\": ").append(jsonString(result.className)).append(",\n");
-            stringBuilder.append("      \"method\": ").append(jsonString(result.methodName)).append(",\n");
-            stringBuilder.append("      \"status\": \"").append(result.passed ? "pass" : "fail").append("\",\n");
-            stringBuilder.append("      \"duration_ms\": ").append(formatDecimal2(result.durationNanos));
-            if (!result.passed) {
-                stringBuilder.append(",\n      \"error\": ").append(jsonString(result.error));
+            builder.append("\n    {\n");
+            builder.append("      \"class\": ").append(jsonString(result.className)).append(",\n");
+            builder.append("      \"method\": ").append(jsonString(result.methodName)).append(",\n");
+            builder.append("      \"status\": ").append(jsonString(result.status)).append(",\n");
+            builder.append("      \"duration_ms\": ").append(formatDecimal2(result.durationNanos));
+            if ("fail".equals(result.status)) {
+                builder.append(",\n      \"error\": ").append(jsonString(result.error));
                 if (result.location != null) {
-                    stringBuilder.append(",\n      \"location\": ").append(jsonString(result.location));
+                    builder.append(",\n      \"location\": ").append(jsonString(result.location));
                 }
                 if (result.stack != null && !result.stack.isEmpty()) {
-                    stringBuilder.append(",\n      \"stack\": [");
+                    builder.append(",\n      \"stack\": [");
                     for (int j = 0; j < result.stack.size(); j++) {
                         if (j > 0) {
-                            stringBuilder.append(", ");
+                            builder.append(", ");
                         }
-                        stringBuilder.append(jsonString(result.stack.get(j)));
+                        builder.append(jsonString(result.stack.get(j)));
                     }
-                    stringBuilder.append("]");
+                    builder.append("]");
                 }
+            } else if ("skip".equals(result.status) && result.error != null && !result.error.isEmpty()) {
+                builder.append(",\n      \"reason\": ").append(jsonString(result.error));
             }
-            stringBuilder.append("\n    }");
+            builder.append("\n    }");
         }
         if (!results.isEmpty()) {
-            stringBuilder.append("\n  ");
+            builder.append("\n  ");
         }
-        stringBuilder.append("]\n}");
-        return stringBuilder.toString();
+        builder.append("]\n}");
+        return builder.toString();
     }
 
     private static java.lang.String jsonString(java.lang.String text) {
         if (text == null) {
             return "null";
         }
-        java.lang.StringBuilder stringBuilder = new java.lang.StringBuilder(text.length() + 2);
-        stringBuilder.append('"');
+        java.lang.StringBuilder builder = new java.lang.StringBuilder(text.length() + 2);
+        builder.append('"');
         for (int i = 0; i < text.length(); i++) {
             char character = text.charAt(i);
             switch (character) {
-                case '"': stringBuilder.append("\\\""); break;
-                case '\\': stringBuilder.append("\\\\"); break;
-                case '\b': stringBuilder.append("\\b"); break;
-                case '\f': stringBuilder.append("\\f"); break;
-                case '\n': stringBuilder.append("\\n"); break;
-                case '\r': stringBuilder.append("\\r"); break;
-                case '\t': stringBuilder.append("\\t"); break;
+                case '"': builder.append("\\\""); break;
+                case '\\': builder.append("\\\\"); break;
+                case '\b': builder.append("\\b"); break;
+                case '\f': builder.append("\\f"); break;
+                case '\n': builder.append("\\n"); break;
+                case '\r': builder.append("\\r"); break;
+                case '\t': builder.append("\\t"); break;
                 default:
                     if (character < 0x20) {
                         final java.lang.String hexDigits = "0123456789abcdef";
-                        stringBuilder.append("\\u00");
-                        stringBuilder.append(hexDigits.charAt((character >> 4) & 0xf));
-                        stringBuilder.append(hexDigits.charAt(character & 0xf));
+                        builder.append("\\u00");
+                        builder.append(hexDigits.charAt((character >> 4) & 0xf));
+                        builder.append(hexDigits.charAt(character & 0xf));
                     } else {
-                        stringBuilder.append(character);
+                        builder.append(character);
                     }
             }
         }
-        stringBuilder.append('"');
-        return stringBuilder.toString();
+        builder.append('"');
+        return builder.toString();
     }
-}
-`)
-
-	files = append(files, sourceFile{
-		RelPath: "__JaTestRunner.java",
-		Bytes:   []byte(runnerBuilder.String()),
-	})
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].RelPath < files[j].RelPath
-	})
-	return files
-}
+`
 
 func javaStringLiteral(value string) string {
 	var builder strings.Builder

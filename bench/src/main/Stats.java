@@ -13,7 +13,10 @@ final class Stats {
     }
 
     static double median(double[] samples) {
-        double[] sortedSamples = sorted(samples);
+        return medianSorted(sorted(samples));
+    }
+
+    static double medianSorted(double[] sortedSamples) {
         int middleIndex = sortedSamples.length / 2;
         return sortedSamples.length % 2 == 1
                 ? sortedSamples[middleIndex]
@@ -33,7 +36,7 @@ final class Stats {
             return "%7.1f ms".formatted(samples[0]);
         }
         double[] sortedSamples = sorted(samples);
-        return "%7.1f ms (min %.1f, max %.1f)".formatted(median(sortedSamples), sortedSamples[0], sortedSamples[sortedSamples.length - 1]);
+        return "%7.1f ms (min %.1f, max %.1f)".formatted(medianSorted(sortedSamples), sortedSamples[0], sortedSamples[sortedSamples.length - 1]);
     }
 
     static String versus(double[] samples, double[] baseline) {

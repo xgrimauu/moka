@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -46,10 +48,7 @@ func parseMavenCoord(spec string) (mavenCoord, error) {
 }
 
 func mavenRepoURL() string {
-	if repoURL := strings.TrimSpace(os.Getenv("JA_MAVEN_REPO")); repoURL != "" {
-		return strings.TrimRight(repoURL, "/")
-	}
-	return defaultMavenRepo
+	return cmp.Or(strings.TrimRight(strings.TrimSpace(os.Getenv("JA_MAVEN_REPO")), "/"), defaultMavenRepo)
 }
 
 type pomProject struct {
@@ -186,11 +185,7 @@ func (resolver *mavenResolver) resolveAll(roots []mavenCoord) ([]LockedJar, erro
 			}
 			visitedExclusions[coordKey] = narrowed
 		} else {
-			copied := make(map[string]bool, len(item.exclusions))
-			for pattern := range item.exclusions {
-				copied[pattern] = true
-			}
-			visitedExclusions[coordKey] = copied
+			visitedExclusions[coordKey] = maps.Clone(item.exclusions)
 		}
 
 		pom, err := resolver.loadPOM(current)
@@ -227,9 +222,7 @@ func (resolver *mavenResolver) resolveAll(roots []mavenCoord) ([]LockedJar, erro
 			if isExcluded(item.exclusions, groupID, artifactID) {
 				continue
 			}
-			if version == "" {
-				version = cleanMavenVersion(pom.Managed[groupArtifact])
-			}
+			version = cmp.Or(version, cleanMavenVersion(pom.Managed[groupArtifact]))
 			if version == "" {
 				continue
 			}
@@ -239,10 +232,7 @@ func (resolver *mavenResolver) resolveAll(roots []mavenCoord) ([]LockedJar, erro
 				selected[groupArtifact] = childCoord
 			}
 
-			nextExclusions := make(map[string]bool, len(item.exclusions)+len(dep.Exclusions))
-			for pattern, excluded := range item.exclusions {
-				nextExclusions[pattern] = excluded
-			}
+			nextExclusions := maps.Clone(item.exclusions)
 			for _, exclusion := range dep.Exclusions {
 				exclGroupID := strings.TrimSpace(exclusion.GroupID)
 				exclArtifactID := strings.TrimSpace(exclusion.ArtifactID)
@@ -297,12 +287,8 @@ func (resolver *mavenResolver) loadPOM(coord mavenCoord) (*resolvedPOM, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load parent pom %s for %s: %w", parentCoord, coord, err)
 		}
-		for key, value := range parent.Props {
-			props[key] = value
-		}
-		for key, value := range parent.Managed {
-			managed[key] = value
-		}
+		maps.Copy(props, parent.Props)
+		maps.Copy(managed, parent.Managed)
 		props["project.parent.groupId"] = parentCoord.Group
 		props["project.parent.artifactId"] = parentCoord.Artifact
 		props["project.parent.version"] = parentCoord.Version
@@ -310,22 +296,11 @@ func (resolver *mavenResolver) loadPOM(coord mavenCoord) (*resolvedPOM, error) {
 		props["parent.version"] = parentCoord.Version
 	}
 
-	for key, value := range rawPOM.Properties.Values {
-		props[key] = value
-	}
+	maps.Copy(props, rawPOM.Properties.Values)
 
-	group := strings.TrimSpace(rawPOM.GroupID)
-	if group == "" {
-		group = coord.Group
-	}
-	artifact := strings.TrimSpace(rawPOM.ArtifactID)
-	if artifact == "" {
-		artifact = coord.Artifact
-	}
-	version := strings.TrimSpace(rawPOM.Version)
-	if version == "" {
-		version = coord.Version
-	}
+	group := cmp.Or(strings.TrimSpace(rawPOM.GroupID), coord.Group)
+	artifact := cmp.Or(strings.TrimSpace(rawPOM.ArtifactID), coord.Artifact)
+	version := cmp.Or(strings.TrimSpace(rawPOM.Version), coord.Version)
 
 	props["project.groupId"] = group
 	props["project.artifactId"] = artifact
@@ -378,10 +353,7 @@ func (resolver *mavenResolver) loadPOM(coord mavenCoord) (*resolvedPOM, error) {
 		}
 	}
 
-	packaging := strings.ToLower(strings.TrimSpace(rawPOM.Packaging))
-	if packaging == "" {
-		packaging = "jar"
-	}
+	packaging := cmp.Or(strings.ToLower(strings.TrimSpace(rawPOM.Packaging)), "jar")
 
 	deps := make([]pomDep, 0, len(rawPOM.Deps))
 	for _, dep := range rawPOM.Deps {
@@ -416,7 +388,7 @@ func (resolver *mavenResolver) fetchPOMBytes(coord mavenCoord) ([]byte, error) {
 	}
 
 	url := resolver.repoURL + "/" + coord.relPath("pom")
-	pomBytes, err := resolver.httpGetBytes(url)
+	pomBytes, err := mavenHTTPGet(resolver.client, url)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pom %s: %w", coord, err)
 	}
@@ -425,10 +397,6 @@ func (resolver *mavenResolver) fetchPOMBytes(coord mavenCoord) ([]byte, error) {
 }
 
 var mavenRetryBaseDelay = 250 * time.Millisecond
-
-func (resolver *mavenResolver) httpGetBytes(url string) ([]byte, error) {
-	return mavenHTTPGet(resolver.client, url)
-}
 
 func mavenHTTPGet(client *http.Client, url string) ([]byte, error) {
 	const maxAttempts = 4
@@ -557,7 +525,7 @@ func (resolver *mavenResolver) downloadAndAuditParallel(coords []mavenCoord) ([]
 			jarURL := resolver.repoURL + "/" + targetCoord.relPath("jar")
 			shaHex, jarPath, cached := readCachedCoordSHA(resolver.cacheDir, targetCoord, jarURL)
 			if !cached {
-				jarBytes, err := resolver.httpGetBytes(jarURL)
+				jarBytes, err := mavenHTTPGet(resolver.client, jarURL)
 				if err != nil {
 					downloadErrs[index] = fmt.Errorf("download jar %s: %w", targetCoord, err)
 					return
@@ -666,7 +634,16 @@ func decodePOMXML(raw []byte) (pomProject, error) {
 	decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
 		switch strings.ToLower(strings.TrimSpace(charset)) {
 		case "iso-8859-1", "latin1", "latin-1", "windows-1252", "us-ascii":
-			return &latin1Reader{r: input}, nil
+			rawBytes, err := io.ReadAll(input)
+			if err != nil {
+				return nil, err
+			}
+			var utf8Buf bytes.Buffer
+			utf8Buf.Grow(len(rawBytes))
+			for _, rawByte := range rawBytes {
+				utf8Buf.WriteRune(rune(rawByte))
+			}
+			return &utf8Buf, nil
 		default:
 			return input, nil
 		}
@@ -675,34 +652,6 @@ func decodePOMXML(raw []byte) (pomProject, error) {
 		return pomProject{}, err
 	}
 	return project, nil
-}
-
-type latin1Reader struct {
-	r   io.Reader
-	buf []byte
-}
-
-func (reader *latin1Reader) Read(dest []byte) (int, error) {
-	if len(reader.buf) > 0 {
-		copied := copy(dest, reader.buf)
-		reader.buf = reader.buf[copied:]
-		return copied, nil
-	}
-	chunk := make([]byte, 512)
-	bytesRead, err := reader.r.Read(chunk)
-	if bytesRead > 0 {
-		var encodedBuf bytes.Buffer
-		for _, rawByte := range chunk[:bytesRead] {
-			encodedBuf.WriteRune(rune(rawByte))
-		}
-		encoded := encodedBuf.Bytes()
-		copied := copy(dest, encoded)
-		if copied < len(encoded) {
-			reader.buf = append(reader.buf[:0], encoded[copied:]...)
-		}
-		return copied, err
-	}
-	return 0, err
 }
 
 func interpolateProps(input string, props map[string]string) string {
@@ -796,11 +745,8 @@ func compareVersions(versionA, versionB string) int {
 		numB, isNumB := parseVersionInt(tokenB)
 		switch {
 		case isNumA && isNumB:
-			if numA != numB {
-				if numA < numB {
-					return -1
-				}
-				return 1
+			if diff := cmp.Compare(numA, numB); diff != 0 {
+				return diff
 			}
 		case isNumA && tokenB == "":
 			if numA != 0 {
@@ -818,21 +764,13 @@ func compareVersions(versionA, versionB string) int {
 			rankA, knownA := qualifierRank(tokenA)
 			rankB, knownB := qualifierRank(tokenB)
 			if knownA && knownB {
-				if rankA != rankB {
-					if rankA < rankB {
-						return -1
-					}
-					return 1
+				if diff := cmp.Compare(rankA, rankB); diff != 0 {
+					return diff
 				}
 				continue
 			}
-			lowerA := strings.ToLower(tokenA)
-			lowerB := strings.ToLower(tokenB)
-			if lowerA != lowerB {
-				if lowerA < lowerB {
-					return -1
-				}
-				return 1
+			if diff := cmp.Compare(strings.ToLower(tokenA), strings.ToLower(tokenB)); diff != 0 {
+				return diff
 			}
 		}
 	}

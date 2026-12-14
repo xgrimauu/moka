@@ -110,16 +110,7 @@ public final class JaWorker {
                         return;
                     }
                     if (System.nanoTime() - LAST_ACTIVITY.get() >= idleNanos) {
-                        RUNNING.set(false);
-                        try {
-                            serverChannel.close();
-                        } catch (IOException ignored) {
-                        }
-                        try {
-                            Files.deleteIfExists(socketPath);
-                        } catch (IOException ignored) {
-                        }
-                        System.exit(0);
+                        shutdownDaemon(serverChannel, socketPath);
                     }
                 }
             }, "ja-idle-watchdog");
@@ -151,30 +142,33 @@ public final class JaWorker {
         }
     }
 
+    private static void shutdownDaemon(ServerSocketChannel serverChannel, Path socketPath) {
+        RUNNING.set(false);
+        try {
+            serverChannel.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            Files.deleteIfExists(socketPath);
+        } catch (IOException ignored) {
+        }
+        System.exit(0);
+    }
+
     private static void serveClient(SocketChannel clientChannel, ServerSocketChannel serverChannel, Path socketPath) {
         try (SocketChannel channel = clientChannel;
              BufferedReader reader = new BufferedReader(new InputStreamReader(Channels.newInputStream(channel), StandardCharsets.UTF_8));
              PrintWriter writer = new PrintWriter(new OutputStreamWriter(Channels.newOutputStream(channel), StandardCharsets.UTF_8), true)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                LAST_ACTIVITY.set(System.nanoTime());
                 boolean keepRunning = handleLine(line, writer);
                 if (!keepRunning) {
-                    RUNNING.set(false);
                     writer.flush();
                     try {
                         channel.shutdownOutput();
                     } catch (IOException ignored) {
                     }
-                    try {
-                        serverChannel.close();
-                    } catch (IOException ignored) {
-                    }
-                    try {
-                        Files.deleteIfExists(socketPath);
-                    } catch (IOException ignored) {
-                    }
-                    System.exit(0);
+                    shutdownDaemon(serverChannel, socketPath);
                 }
             }
         } catch (IOException ignored) {
@@ -223,14 +217,8 @@ public final class JaWorker {
             return "ERR 0 " + encode("invalid COMPILE argument count");
         }
 
-        List<String> options = new ArrayList<>(optionCount);
-        for (int i = 0; i < optionCount; i++) {
-            options.add(decode(parts[2 + i]));
-        }
-        List<String> files = new ArrayList<>(parts.length - 2 - optionCount);
-        for (int i = 2 + optionCount; i < parts.length; i++) {
-            files.add(decode(parts[i]));
-        }
+        List<String> options = decodeRange(parts, 2, 2 + optionCount);
+        List<String> files = decodeRange(parts, 2 + optionCount, parts.length);
 
         StringWriter writer = new StringWriter();
         boolean succeeded = false;
@@ -280,18 +268,9 @@ public final class JaWorker {
             return "ERR 0 " + encode("invalid LINT argument count");
         }
 
-        List<String> options = new ArrayList<>(optionCount);
-        for (int i = 0; i < optionCount; i++) {
-            options.add(decode(parts[2 + i]));
-        }
-        List<String> rules = new ArrayList<>(ruleCount);
-        for (int i = 0; i < ruleCount; i++) {
-            rules.add(decode(parts[rulesIndex + 1 + i]));
-        }
-        List<String> files = new ArrayList<>(parts.length - filesIndex);
-        for (int i = filesIndex; i < parts.length; i++) {
-            files.add(decode(parts[i]));
-        }
+        List<String> options = decodeRange(parts, 2, rulesIndex);
+        List<String> rules = decodeRange(parts, rulesIndex + 1, filesIndex);
+        List<String> files = decodeRange(parts, filesIndex, parts.length);
 
         LintRunner.Result result;
         synchronized (COMPILE_LOCK) {
@@ -301,6 +280,14 @@ public final class JaWorker {
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
         String status = result.ok() ? "OK" : "ERR";
         return status + " " + elapsedMs + " " + encode(LintDiagnostic.toJsonArray(result.diagnostics()));
+    }
+
+    private static List<String> decodeRange(String[] parts, int from, int to) {
+        List<String> decoded = new ArrayList<>(to - from);
+        for (int i = from; i < to; i++) {
+            decoded.add(decode(parts[i]));
+        }
+        return decoded;
     }
 
     private static String encode(String text) {

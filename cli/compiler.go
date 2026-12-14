@@ -56,14 +56,14 @@ func collectSources(targetPath string) (sources []sourceFile, label string, isDi
 	if err != nil {
 		return nil, "", false, err
 	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return nil, "", false, err
-	}
 
 	if !info.IsDir() {
 		if !strings.HasSuffix(targetPath, ".java") {
 			return nil, "", false, fmt.Errorf("%s is not a .java file", targetPath)
+		}
+		absTarget, err := filepath.Abs(targetPath)
+		if err != nil {
+			return nil, "", false, err
 		}
 		sourceBytes, err := os.ReadFile(absTarget)
 		if err != nil {
@@ -73,26 +73,14 @@ func collectSources(targetPath string) (sources []sourceFile, label string, isDi
 		return []sourceFile{{AbsPath: absTarget, RelPath: name, Bytes: sourceBytes}}, name, false, nil
 	}
 
-	scanRoot := absTarget
-	var skipTopLevel map[string]bool
-	var skipExact string
-	if standardMainDir := filepath.Join(absTarget, "src", "main"); isExistingDir(standardMainDir) {
-		scanRoot = standardMainDir
-		skipTopLevel = map[string]bool{"resources": true}
-	} else {
-		skipTopLevel = flatRootSkipDirs()
-		skipExact = filepath.Join(absTarget, "src", "test")
-	}
-
-	collected, err := collectJavaFilesInDir(scanRoot, skipTopLevel, skipExact)
+	collected, label, hasMain, err := collectMainSourcesIfPresent(targetPath)
 	if err != nil {
 		return nil, "", true, err
 	}
-	if len(collected) == 0 {
+	if !hasMain {
 		return nil, "", true, fmt.Errorf("no .java files found in %s", targetPath)
 	}
-
-	return collected, filepath.Base(absTarget), true, nil
+	return collected, label, true, nil
 }
 
 func collectMainSourcesIfPresent(projectDir string) ([]sourceFile, string, bool, error) {
@@ -222,16 +210,61 @@ func isExistingDir(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-func compileTarget(jdk JDK, cacheDir, targetPath string, options CompileOptions) (CompileResult, error) {
-	return compileTargetWithInputs(jdk, cacheDir, targetPath, options, BuildInputs{})
-}
-
 func compileTargetWithInputs(jdk JDK, cacheDir, targetPath string, options CompileOptions, inputs BuildInputs) (CompileResult, error) {
 	sources, label, _, err := collectSources(targetPath)
 	if err != nil {
 		return CompileResult{}, err
 	}
 	return compileSourcesWithInputs(jdk, cacheDir, label, sources, options, inputs, true)
+}
+
+func buildJavacOptions(outDir string, classpath, processorPath []string, generatedDir, release string, enablePreview bool, extra ...string) []string {
+	opts := make([]string, 0, 12+len(extra))
+	if outDir != "" {
+		opts = append(opts, "-d", outDir)
+	}
+	opts = append(opts, "-encoding", "UTF-8", "-parameters")
+	opts = append(opts, extra...)
+	if len(classpath) > 0 {
+		opts = append(opts, "-cp", strings.Join(classpath, string(os.PathListSeparator)))
+	}
+	if len(processorPath) > 0 {
+		opts = append(opts,
+			"-proc:full",
+			"-processorpath", strings.Join(processorPath, string(os.PathListSeparator)),
+			"-s", generatedDir,
+		)
+	} else {
+		opts = append(opts, "-proc:none")
+	}
+	if release != "" {
+		opts = append(opts, "--release", release)
+	}
+	if enablePreview {
+		opts = append(opts, "--enable-preview")
+	}
+	return opts
+}
+
+func runJavac(jdk JDK, cacheDir string, opts CompileOptions, javacOpts, filePaths []string) (string, bool, error) {
+	if !opts.NoDaemon {
+		response, err := sendDaemonRequest(jdk, cacheDir, encodeCompileRequest(javacOpts, filePaths))
+		if err == nil {
+			if !response.OK {
+				return response.Diagnostics, true, &CompileError{Diagnostics: response.Diagnostics}
+			}
+			return response.Diagnostics, true, nil
+		}
+		var unavailableErr daemonUnavailableError
+		if !errors.As(err, &unavailableErr) {
+			return "", false, err
+		}
+	}
+	output, err := compileDirect(jdk, javacOpts, filePaths)
+	if err != nil {
+		return output, false, &CompileError{Diagnostics: output}
+	}
+	return output, false, nil
 }
 
 func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceFile, options CompileOptions, inputs BuildInputs, inspectMain bool) (CompileResult, error) {
@@ -308,55 +341,18 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 		filePaths[i] = destPath
 	}
 
-	javacOptions := []string{"-d", tempClassesDir, "-encoding", "UTF-8", "-parameters"}
-	if len(inputs.Classpath) > 0 {
-		javacOptions = append(javacOptions, "-cp", strings.Join(inputs.Classpath, string(os.PathListSeparator)))
-	}
+	var tempGeneratedDir string
 	if len(inputs.ProcessorPath) > 0 {
-		tempGeneratedDir := filepath.Join(tempDir, "generated")
+		tempGeneratedDir = filepath.Join(tempDir, "generated")
 		if err := os.MkdirAll(tempGeneratedDir, 0o755); err != nil {
 			return CompileResult{}, err
 		}
-		javacOptions = append(javacOptions,
-			"-proc:full",
-			"-processorpath", strings.Join(inputs.ProcessorPath, string(os.PathListSeparator)),
-			"-s", tempGeneratedDir,
-		)
-	} else {
-		javacOptions = append(javacOptions, "-proc:none")
 	}
-	if effectiveOptions.Release != "" {
-		javacOptions = append(javacOptions, "--release", effectiveOptions.Release)
-	}
-	if effectiveOptions.EnablePreview {
-		javacOptions = append(javacOptions, "--enable-preview")
-	}
+	javacOptions := buildJavacOptions(tempClassesDir, inputs.Classpath, inputs.ProcessorPath, tempGeneratedDir, effectiveOptions.Release, effectiveOptions.EnablePreview)
 
-	var diagnostics string
-	usedWorker := false
-
-	if !effectiveOptions.NoDaemon {
-		response, err := compileViaDaemon(jdk, cacheDir, javacOptions, filePaths)
-		if err == nil {
-			usedWorker = true
-			diagnostics = response.Diagnostics
-			if !response.OK {
-				return CompileResult{}, &CompileError{Diagnostics: diagnostics}
-			}
-		} else {
-			var unavailableErr daemonUnavailableError
-			if !errors.As(err, &unavailableErr) {
-				return CompileResult{}, err
-			}
-		}
-	}
-
-	if !usedWorker {
-		output, err := compileDirect(jdk, javacOptions, filePaths)
-		diagnostics = output
-		if err != nil {
-			return CompileResult{}, &CompileError{Diagnostics: diagnostics}
-		}
+	diagnostics, usedWorker, err := runJavac(jdk, cacheDir, effectiveOptions, javacOptions, filePaths)
+	if err != nil {
+		return CompileResult{}, err
 	}
 
 	var mainClasses []MainCandidate

@@ -22,31 +22,48 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-public final class UnusedImportRule implements LintRule {
+final class ImportChecks {
     private record SingleImport(String qualified, String simpleName, int line, int column) {
     }
 
-    @Override
-    public String name() {
-        return "unused-import";
+    private ImportChecks() {
     }
 
-    @Override
-    public void check(CompilationUnitTree compilationUnit, String filePath, Trees trees, DocTrees docTrees, List<LintDiagnostic> diagnostics) {
+    static void check(
+            CompilationUnitTree compilationUnit,
+            String filePath,
+            Trees trees,
+            DocTrees docTrees,
+            boolean checkUnused,
+            boolean checkWildcard,
+            List<LintDiagnostic> diagnostics) {
         SourcePositions positions = trees.getSourcePositions();
         LineMap lineMap = compilationUnit.getLineMap();
 
-        Set<String> seenImports = new HashSet<>();
-        List<SingleImport> candidates = new ArrayList<>();
+        Set<String> seenImports = checkUnused ? new HashSet<>() : null;
+        List<SingleImport> candidates = checkUnused ? new ArrayList<>() : null;
 
         for (ImportTree importTree : compilationUnit.getImports()) {
             String qualifiedName = importTree.getQualifiedIdentifier().toString();
-            if (qualifiedName.endsWith(".*")) {
-                continue;
-            }
             long startPosition = positions.getStartPosition(compilationUnit, importTree);
             int line = startPosition >= 0 ? (int) lineMap.getLineNumber(startPosition) : 1;
             int column = startPosition >= 0 ? (int) lineMap.getColumnNumber(startPosition) : 1;
+
+            if (qualifiedName.endsWith(".*")) {
+                if (checkWildcard) {
+                    diagnostics.add(new LintDiagnostic(
+                            filePath,
+                            line,
+                            column,
+                            "warning",
+                            "wildcard-import",
+                            "wildcard import: " + qualifiedName));
+                }
+                continue;
+            }
+            if (!checkUnused) {
+                continue;
+            }
 
             String importKey = (importTree.isStatic() ? "static:" : "") + qualifiedName;
             if (!seenImports.add(importKey)) {
@@ -55,7 +72,7 @@ public final class UnusedImportRule implements LintRule {
                         line,
                         column,
                         "warning",
-                        name(),
+                        "unused-import",
                         "duplicate import: " + qualifiedName));
                 continue;
             }
@@ -66,7 +83,7 @@ public final class UnusedImportRule implements LintRule {
             }
         }
 
-        if (candidates.isEmpty()) {
+        if (!checkUnused || candidates.isEmpty()) {
             return;
         }
 
@@ -78,7 +95,7 @@ public final class UnusedImportRule implements LintRule {
                         singleImport.line,
                         singleImport.column,
                         "warning",
-                        name(),
+                        "unused-import",
                         "unused import: " + singleImport.qualified));
             }
         }

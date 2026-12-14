@@ -60,7 +60,7 @@ func TestStdioWorkerWarmCompilesAndErrorRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		compileStart := time.Now()
-		response, err := worker.Compile([]string{"-d", outputDir, "-encoding", "UTF-8"}, []string{sourcePath})
+		response, err := worker.sendRequest(encodeCompileRequest([]string{"-d", outputDir, "-encoding", "UTF-8"}, []string{sourcePath}))
 		elapsed := time.Since(compileStart)
 		if err != nil {
 			t.Fatalf("compile #%d transport error: %v", i, err)
@@ -86,7 +86,7 @@ func TestStdioWorkerWarmCompilesAndErrorRecovery(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte("public class Hello { invalid syntax }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	badResponse, err := worker.Compile([]string{"-d", badOutputDir, "-encoding", "UTF-8"}, []string{sourcePath})
+	badResponse, err := worker.sendRequest(encodeCompileRequest([]string{"-d", badOutputDir, "-encoding", "UTF-8"}, []string{sourcePath}))
 	if err != nil {
 		t.Fatalf("bad compile transport error: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestStdioWorkerWarmCompilesAndErrorRecovery(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte("public class Hello { public static void main(String[] a) {} }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recoverResponse, err := worker.Compile([]string{"-d", recoverOutputDir, "-encoding", "UTF-8"}, []string{sourcePath})
+	recoverResponse, err := worker.sendRequest(encodeCompileRequest([]string{"-d", recoverOutputDir, "-encoding", "UTF-8"}, []string{sourcePath}))
 	if err != nil || !recoverResponse.OK {
 		t.Fatalf("worker failed to recover: ok=%v err=%v diag=%s", recoverResponse.OK, err, recoverResponse.Diagnostics)
 	}
@@ -127,7 +127,7 @@ func TestSocketDaemonEndToEndWhenAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	firstResult, err := compileTarget(jdk, cacheDir, sourcePath, CompileOptions{})
+	firstResult, err := compileTargetWithInputs(jdk, cacheDir, sourcePath, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("first compile: %v", err)
 	}
@@ -144,7 +144,7 @@ func TestSocketDaemonEndToEndWhenAllowed(t *testing.T) {
 	if err := os.WriteFile(sourcePath, []byte("public class SocketTest { public static void main(String[] args) { System.out.println(\"v2\"); } }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	secondResult, err := compileTarget(jdk, cacheDir, sourcePath, CompileOptions{})
+	secondResult, err := compileTargetWithInputs(jdk, cacheDir, sourcePath, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("second compile: %v", err)
 	}

@@ -128,23 +128,19 @@ final class Proc {
         @Override
         public void close() throws IOException {
             try {
-                stop();
+                List<ProcessHandle> descendants = process.descendants().toList();
+                descendants.forEach(ProcessHandle::destroy);
+                process.destroy();
+                if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                    descendants.forEach(ProcessHandle::destroyForcibly);
+                    process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                }
+                // GradleDaemon starts JavaExec outside the CLI process tree, so stop the listener on our ephemeral port.
+                if (port > 0) {
+                    killListener(port);
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-            }
-        }
-
-        private void stop() throws IOException, InterruptedException {
-            List<ProcessHandle> descendants = process.descendants().toList();
-            descendants.forEach(ProcessHandle::destroy);
-            process.destroy();
-            if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                descendants.forEach(ProcessHandle::destroyForcibly);
-                process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
-            }
-            // GradleDaemon starts JavaExec outside the CLI process tree, so stop the listener on our ephemeral port.
-            if (port > 0) {
-                killListener(port);
             }
         }
 

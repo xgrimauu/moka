@@ -4,14 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +21,6 @@ import (
 const incrementalFormatVersion = 1
 
 type IncClassInfo struct {
-	RelClassPath   string   `json:"rel_class_path"`
 	BinaryName     string   `json:"binary_name"`
 	OwnerSource    string   `json:"owner_source"`
 	ABIHash        string   `json:"abi_hash"`
@@ -42,22 +41,16 @@ func computeIncrementalScopeKey(jdk JDK, label string, sources []sourceFile, opt
 	}
 	root := commonSourceRoot(sources)
 	hasher := sha256.New()
-	writePart := func(value string) {
-		hasher.Write([]byte(strconv.Itoa(len(value))))
-		hasher.Write([]byte{':'})
-		hasher.Write([]byte(value))
-		hasher.Write([]byte{0})
-	}
-	writePart(cacheFormatVersion)
-	writePart("inc-" + strconv.Itoa(incrementalFormatVersion))
-	writePart(jdk.Fingerprint)
-	writePart(label)
-	writePart(root)
-	writePart(opts.Release)
-	writePart(strconv.FormatBool(opts.EnablePreview))
-	writePart(strconv.Itoa(len(tokens)))
+	writeHashField(hasher, cacheFormatVersion)
+	writeHashField(hasher, "inc-"+strconv.Itoa(incrementalFormatVersion))
+	writeHashField(hasher, jdk.Fingerprint)
+	writeHashField(hasher, label)
+	writeHashField(hasher, root)
+	writeHashField(hasher, opts.Release)
+	writeHashField(hasher, strconv.FormatBool(opts.EnablePreview))
+	writeHashField(hasher, strconv.Itoa(len(tokens)))
 	for _, token := range tokens {
-		writePart(token)
+		writeHashField(hasher, token)
 	}
 	return hex.EncodeToString(hasher.Sum(nil)[:16])
 }
@@ -212,18 +205,16 @@ func extractJavaPackage(source []byte) string {
 	return builder.String()
 }
 
-func scanClassesDirForInc(classesDir string, pkgBaseToRel map[string]string) (map[string]IncClassInfo, error) {
+func scanIncClasses(dir string, pkgBaseToRel map[string]string) (map[string]IncClassInfo, error) {
 	classes := make(map[string]IncClassInfo)
-	projectClasses := make(map[string]bool)
-
-	err := filepath.WalkDir(classesDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(dir, func(filePath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".class") || entry.Name() == "module-info.class" {
 			return nil
 		}
-		relPath, err := filepath.Rel(classesDir, filePath)
+		relPath, err := filepath.Rel(dir, filePath)
 		if err != nil {
 			return err
 		}
@@ -236,12 +227,9 @@ func scanClassesDirForInc(classesDir string, pkgBaseToRel map[string]string) (ma
 		if err != nil {
 			return fmt.Errorf("parse ABI for %s: %w", relSlash, err)
 		}
-		owner := resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel)
-		projectClasses[abi.BinaryName] = true
 		classes[relSlash] = IncClassInfo{
-			RelClassPath:   relSlash,
 			BinaryName:     abi.BinaryName,
-			OwnerSource:    owner,
+			OwnerSource:    resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
 			ABIHash:        abi.ABIHash,
 			AnnotationHash: abi.AnnotationHash,
 			Refs:           abi.Refs,
@@ -251,26 +239,32 @@ func scanClassesDirForInc(classesDir string, pkgBaseToRel map[string]string) (ma
 	if err != nil {
 		return nil, err
 	}
-
-	// Keep only references to classes within this compilation unit.
-	for relClassPath, info := range classes {
-		var internalRefs []string
-		for _, ref := range info.Refs {
-			if projectClasses[ref] {
-				internalRefs = append(internalRefs, ref)
-			}
-		}
-		info.Refs = internalRefs
-		classes[relClassPath] = info
-	}
 	return classes, nil
+}
+
+func filterInternalRefs(refs []string, projectClasses map[string]bool) []string {
+	var internal []string
+	for _, ref := range refs {
+		if projectClasses[ref] {
+			internal = append(internal, ref)
+		}
+	}
+	return internal
 }
 
 func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncState, error) {
 	pkgBaseToRel, _ := buildSourceOwnerLookup(sources)
-	classes, err := scanClassesDirForInc(classesDir, pkgBaseToRel)
+	classes, err := scanIncClasses(classesDir, pkgBaseToRel)
 	if err != nil {
 		return nil, err
+	}
+	projectClasses := make(map[string]bool, len(classes))
+	for _, info := range classes {
+		projectClasses[info.BinaryName] = true
+	}
+	for relClassPath, info := range classes {
+		info.Refs = filterInternalRefs(info.Refs, projectClasses)
+		classes[relClassPath] = info
 	}
 	return &IncState{
 		Version:    incrementalFormatVersion,
@@ -316,9 +310,17 @@ func tryIncrementalCompile(
 	var added, modified []string
 	for relPath, currentHash := range fileHashes {
 		prevHash, exists := prevState.FileHashes[relPath]
+		if exists && prevHash == currentHash {
+			continue
+		}
+		// Fall back on module-info.java or package-info.java edits.
+		baseName := path.Base(relPath)
+		if baseName == "module-info.java" || baseName == "package-info.java" {
+			return CompileResult{}, false, nil
+		}
 		if !exists {
 			added = append(added, relPath)
-		} else if prevHash != currentHash {
+		} else {
 			modified = append(modified, relPath)
 		}
 	}
@@ -332,14 +334,6 @@ func tryIncrementalCompile(
 		return CompileResult{}, false, nil
 	}
 
-	// Fall back on module-info.java or package-info.java edits.
-	for _, relPath := range append(append([]string(nil), added...), modified...) {
-		baseName := path.Base(relPath)
-		if baseName == "module-info.java" || baseName == "package-info.java" {
-			return CompileResult{}, false, nil
-		}
-	}
-
 	pkgBaseToRel, relToPkg := buildSourceOwnerLookup(sources)
 	hasProcessors := len(inputs.ProcessorPath) > 0
 
@@ -347,12 +341,12 @@ func tryIncrementalCompile(
 	classToSource := make(map[string]string, len(prevState.Classes))
 	sourceToPrevClasses := make(map[string]map[string]IncClassInfo)
 	prevGeneratedByRel := make(map[string]IncClassInfo)
-	for _, classInfo := range prevState.Classes {
+	for relClassPath, classInfo := range prevState.Classes {
 		if classInfo.OwnerSource == "" {
 			if !hasProcessors {
 				return CompileResult{}, false, nil
 			}
-			prevGeneratedByRel[classInfo.RelClassPath] = classInfo
+			prevGeneratedByRel[relClassPath] = classInfo
 			continue
 		}
 		classToSource[classInfo.BinaryName] = classInfo.OwnerSource
@@ -445,11 +439,7 @@ func tryIncrementalCompile(
 			roundClasspath = stageClasspath
 		}
 
-		dirtyRelPaths := make([]string, 0, len(dirtySet))
-		for relPath := range dirtySet {
-			dirtyRelPaths = append(dirtyRelPaths, relPath)
-		}
-		sort.Strings(dirtyRelPaths)
+		dirtyRelPaths := slices.Sorted(maps.Keys(dirtySet))
 		dirtyPaths := make([]string, len(dirtyRelPaths))
 		for i, relPath := range dirtyRelPaths {
 			dirtyPaths[i] = sourceByRel[relPath].AbsPath
@@ -459,26 +449,14 @@ func tryIncrementalCompile(
 		classpathEntries = append(classpathEntries, roundClasspath)
 		classpathEntries = append(classpathEntries, inputs.Classpath...)
 
-		javacOpts := []string{"-d", incOutDir, "-encoding", "UTF-8", "-parameters", "-cp", strings.Join(classpathEntries, string(os.PathListSeparator))}
+		var generatedDir string
 		if hasProcessors {
-			generatedDir := filepath.Join(workDir, fmt.Sprintf("gen-%d", round))
+			generatedDir = filepath.Join(workDir, fmt.Sprintf("gen-%d", round))
 			if err := os.MkdirAll(generatedDir, 0o755); err != nil {
 				return CompileResult{}, false, err
 			}
-			javacOpts = append(javacOpts,
-				"-proc:full",
-				"-processorpath", strings.Join(inputs.ProcessorPath, string(os.PathListSeparator)),
-				"-s", generatedDir,
-			)
-		} else {
-			javacOpts = append(javacOpts, "-proc:none")
 		}
-		if opts.Release != "" {
-			javacOpts = append(javacOpts, "--release", opts.Release)
-		}
-		if opts.EnablePreview {
-			javacOpts = append(javacOpts, "--enable-preview")
-		}
+		javacOpts := buildJavacOptions(incOutDir, classpathEntries, inputs.ProcessorPath, generatedDir, opts.Release, opts.EnablePreview)
 
 		diagnostics, workerOK, compileErr := runJavac(jdk, cacheDir, opts, javacOpts, dirtyPaths)
 		if compileErr != nil {
@@ -487,7 +465,7 @@ func tryIncrementalCompile(
 		usedWorker = workerOK
 		finalDiagnostics = diagnostics
 
-		newClasses, err := scanNewIncClasses(incOutDir, pkgBaseToRel)
+		newClasses, err := scanIncClasses(incOutDir, pkgBaseToRel)
 		if err != nil {
 			return CompileResult{}, false, nil
 		}
@@ -497,12 +475,12 @@ func tryIncrementalCompile(
 		abiChangedSources := make(map[string]bool)
 		abiChangedGenerated := make(map[string]bool)
 
-		for _, classInfo := range newClasses {
+		for relClassPath, classInfo := range newClasses {
 			if classInfo.OwnerSource == "" {
 				if !hasProcessors {
 					return CompileResult{}, false, nil
 				}
-				prevGenerated, existed := prevGeneratedByRel[classInfo.RelClassPath]
+				prevGenerated, existed := prevGeneratedByRel[relClassPath]
 				if !existed {
 					// Brand-new generated class: fall back to full compile to ensure full processor graph consistency.
 					return CompileResult{}, false, nil
@@ -632,13 +610,7 @@ func tryIncrementalCompile(
 		projectClasses[classInfo.BinaryName] = true
 	}
 	for relPath, classInfo := range finalNewClasses {
-		var internalRefs []string
-		for _, ref := range classInfo.Refs {
-			if projectClasses[ref] {
-				internalRefs = append(internalRefs, ref)
-			}
-		}
-		classInfo.Refs = internalRefs
+		classInfo.Refs = filterInternalRefs(classInfo.Refs, projectClasses)
 		updatedClasses[relPath] = classInfo
 	}
 
@@ -661,41 +633,6 @@ func tryIncrementalCompile(
 		Diagnostics:   finalDiagnostics,
 		Duration:      time.Since(start),
 	}, true, nil
-}
-
-func scanNewIncClasses(incOutDir string, pkgBaseToRel map[string]string) (map[string]IncClassInfo, error) {
-	classes := make(map[string]IncClassInfo)
-	err := filepath.WalkDir(incOutDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".class") || entry.Name() == "module-info.class" {
-			return nil
-		}
-		relPath, err := filepath.Rel(incOutDir, filePath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(relPath)
-		data, err := os.ReadFile(filePath)
-		if err != nil {
-			return err
-		}
-		abi, err := parseClassABI(data)
-		if err != nil {
-			return err
-		}
-		classes[relSlash] = IncClassInfo{
-			RelClassPath:   relSlash,
-			BinaryName:     abi.BinaryName,
-			OwnerSource:    resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
-			ABIHash:        abi.ABIHash,
-			AnnotationHash: abi.AnnotationHash,
-			Refs:           abi.Refs,
-		}
-		return nil
-	})
-	return classes, err
 }
 
 func collectTransitiveDependents(
@@ -742,36 +679,16 @@ func collectTransitiveDependents(
 	return dependents
 }
 
-func copyUntouchedClassesParallel(srcRoot, dstRoot string, prevClasses map[string]IncClassInfo, dirtySources, skipRelPaths map[string]bool) error {
-	type copyJob struct {
-		src string
-		dst string
-	}
-	jobs := make([]copyJob, 0, len(prevClasses))
-	madeDirs := make(map[string]bool)
-	for relPath, classInfo := range prevClasses {
-		if dirtySources[classInfo.OwnerSource] || (skipRelPaths != nil && skipRelPaths[relPath]) {
-			continue
-		}
-		srcPath := filepath.Join(srcRoot, filepath.FromSlash(relPath))
-		dstPath := filepath.Join(dstRoot, filepath.FromSlash(relPath))
-		dstDir := filepath.Dir(dstPath)
-		if !madeDirs[dstDir] {
-			if err := os.MkdirAll(dstDir, 0o755); err != nil {
-				return err
-			}
-			madeDirs[dstDir] = true
-		}
-		jobs = append(jobs, copyJob{src: srcPath, dst: dstPath})
-	}
+type copyJob struct {
+	src string
+	dst string
+}
+
+func runCopyJobsParallel(jobs []copyJob) error {
 	if len(jobs) == 0 {
 		return nil
 	}
-
-	workers := 8
-	if len(jobs) < workers {
-		workers = len(jobs)
-	}
+	workers := min(8, len(jobs))
 	jobsCh := make(chan copyJob, len(jobs))
 	for _, job := range jobs {
 		jobsCh <- job
@@ -783,7 +700,7 @@ func copyUntouchedClassesParallel(srcRoot, dstRoot string, prevClasses map[strin
 		errMutex  sync.Mutex
 		firstErr  error
 	)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		waitGroup.Add(1)
 		go func() {
 			defer waitGroup.Done()
@@ -807,6 +724,27 @@ func copyUntouchedClassesParallel(srcRoot, dstRoot string, prevClasses map[strin
 	}
 	waitGroup.Wait()
 	return firstErr
+}
+
+func copyUntouchedClassesParallel(srcRoot, dstRoot string, prevClasses map[string]IncClassInfo, dirtySources, skipRelPaths map[string]bool) error {
+	jobs := make([]copyJob, 0, len(prevClasses))
+	madeDirs := make(map[string]bool)
+	for relPath, classInfo := range prevClasses {
+		if dirtySources[classInfo.OwnerSource] || (skipRelPaths != nil && skipRelPaths[relPath]) {
+			continue
+		}
+		srcPath := filepath.Join(srcRoot, filepath.FromSlash(relPath))
+		dstPath := filepath.Join(dstRoot, filepath.FromSlash(relPath))
+		dstDir := filepath.Dir(dstPath)
+		if !madeDirs[dstDir] {
+			if err := os.MkdirAll(dstDir, 0o755); err != nil {
+				return err
+			}
+			madeDirs[dstDir] = true
+		}
+		jobs = append(jobs, copyJob{src: srcPath, dst: dstPath})
+	}
+	return runCopyJobsParallel(jobs)
 }
 
 func moveClassesTree(srcRoot, dstRoot string) error {
@@ -870,39 +808,7 @@ func mergeMainCandidates(
 	for _, candidate := range newMainClasses {
 		byName[candidate.ClassName] = candidate
 	}
-	merged := make([]MainCandidate, 0, len(byName))
-	for _, candidate := range byName {
-		merged = append(merged, candidate)
-	}
-	sort.Slice(merged, func(i, j int) bool {
-		if merged[i].Nested != merged[j].Nested {
-			return !merged[i].Nested
-		}
-		if merged[i].Rank != merged[j].Rank {
-			return merged[i].Rank > merged[j].Rank
-		}
-		return merged[i].ClassName < merged[j].ClassName
-	})
+	merged := slices.Collect(maps.Values(byName))
+	sortMainCandidates(merged)
 	return merged
-}
-
-func runJavac(jdk JDK, cacheDir string, opts CompileOptions, javacOpts, filePaths []string) (string, bool, error) {
-	if !opts.NoDaemon {
-		response, err := compileViaDaemon(jdk, cacheDir, javacOpts, filePaths)
-		if err == nil {
-			if !response.OK {
-				return response.Diagnostics, true, &CompileError{Diagnostics: response.Diagnostics}
-			}
-			return response.Diagnostics, true, nil
-		}
-		var unavailableErr daemonUnavailableError
-		if !errors.As(err, &unavailableErr) {
-			return "", false, err
-		}
-	}
-	output, err := compileDirect(jdk, javacOpts, filePaths)
-	if err != nil {
-		return output, false, &CompileError{Diagnostics: output}
-	}
-	return output, false, nil
 }

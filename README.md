@@ -238,7 +238,9 @@ The plan is to grow a small set of explicit, reflection-free Java libraries dist
 
 ## Documentation
 
-- [docs/testing.md](docs/testing.md) explains how `ja test` discovers, compiles, caches, filters, and runs tests.
+- [MANIFESTO.md](MANIFESTO.md) lays out the principles behind `ja` and why plain modern OpenJDK replaces heavy build and framework layers.
+- [docs/agents.md](docs/agents.md) gives coding agents concrete rules and examples for writing idiomatic `ja` code without falling back to Gradle, Spring Boot, or Lombok habits.
+- [docs/testing.md](docs/testing.md) explains how `ja test` discovers, compiles, caches, filters, and runs both plain Stage 1 tests and JUnit 5 suites.
 - [docs/benchmarks.md](docs/benchmarks.md) lists all local benchmark numbers and methodology for both `bench/` and the local JDK 25 service comparison.
 
 ## Requirements and environment

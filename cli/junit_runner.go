@@ -13,7 +13,6 @@ func junitRunnerSources() []sourceFile {
 
 const junitRunnerJavaSource = `import java.io.PrintStream;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,33 +33,6 @@ import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 
 public final class __JaJUnitRunner {
-
-    private static final class __JaResult {
-        final String className;
-        final String methodName;
-        final String status;
-        final long durationNanos;
-        final String error;
-        final String location;
-        final List<String> stack;
-
-        __JaResult(
-                String className,
-                String methodName,
-                String status,
-                long durationNanos,
-                String error,
-                String location,
-                List<String> stack) {
-            this.className = className;
-            this.methodName = methodName;
-            this.status = status;
-            this.durationNanos = durationNanos;
-            this.error = error;
-            this.location = location;
-            this.stack = stack;
-        }
-    }
 
     public static void main(String[] args) {
         boolean asJson = false;
@@ -110,7 +82,7 @@ public final class __JaJUnitRunner {
         Launcher launcher = LauncherFactory.create();
 
         final ConcurrentHashMap<String, Long> startTimes = new ConcurrentHashMap<String, Long>();
-        final List<__JaResult> results = Collections.synchronizedList(new ArrayList<__JaResult>());
+        final List<__JaResult> results = new ArrayList<__JaResult>();
         final int[] counts = new int[3]; // 0=passed, 1=failed, 2=skipped
         final long[] totalNanos = new long[1];
         final TestPlan[] currentPlan = new TestPlan[1];
@@ -135,11 +107,11 @@ public final class __JaJUnitRunner {
                 String[] target = resolveTarget(currentPlan[0], testIdentifier);
                 synchronized (counts) {
                     counts[2]++;
-                }
-                results.add(new __JaResult(target[0], target[1], "skip", 0L, reason, null, null));
-                if (!jsonMode) {
-                    String suffix = (reason == null || reason.isEmpty()) ? "" : " (" + reason + ")";
-                    output.println("SKIP " + target[0] + "#" + target[1] + suffix);
+                    results.add(new __JaResult(target[0], target[1], "skip", 0L, reason, null, null));
+                    if (!jsonMode) {
+                        String suffix = (reason == null || reason.isEmpty()) ? "" : " (" + reason + ")";
+                        output.println("SKIP " + target[0] + "#" + target[1] + suffix);
+                    }
                 }
             }
 
@@ -155,45 +127,39 @@ public final class __JaJUnitRunner {
                 }
 
                 String[] target = resolveTarget(currentPlan[0], testIdentifier);
-                synchronized (counts) {
-                    totalNanos[0] += elapsed;
+                Throwable caught = null;
+                String errorText = null;
+                List<String> stack = null;
+                String location = null;
+                if (status == TestExecutionResult.Status.ABORTED) {
+                    Throwable cause = result.getThrowable().orElse(null);
+                    errorText = cause == null ? "aborted" : formatError(cause);
+                } else if (status != TestExecutionResult.Status.SUCCESSFUL) {
+                    caught = result.getThrowable().orElse(new AssertionError("Test failed without exception"));
+                    errorText = formatError(caught);
+                    stack = filterStack(caught, true);
+                    location = findLocation(caught, target[0], true);
                 }
 
-                if (status == TestExecutionResult.Status.SUCCESSFUL) {
-                    synchronized (counts) {
+                synchronized (counts) {
+                    totalNanos[0] += elapsed;
+                    if (status == TestExecutionResult.Status.SUCCESSFUL) {
                         counts[0]++;
-                    }
-                    results.add(new __JaResult(target[0], target[1], "pass", elapsed, null, null, null));
-                    if (!jsonMode) {
-                        output.println("PASS " + target[0] + "#" + target[1] + " (" + formatMs(elapsed) + ")");
-                    }
-                } else if (status == TestExecutionResult.Status.ABORTED) {
-                    synchronized (counts) {
-                        counts[2]++;
-                    }
-                    Throwable cause = result.getThrowable().orElse(null);
-                    String reason = cause == null ? "aborted" : formatError(cause);
-                    results.add(new __JaResult(target[0], target[1], "skip", elapsed, reason, null, null));
-                    if (!jsonMode) {
-                        output.println("SKIP " + target[0] + "#" + target[1] + " (" + reason + ")");
-                    }
-                } else {
-                    synchronized (counts) {
-                        counts[1]++;
-                    }
-                    Throwable caught = result.getThrowable().orElse(new AssertionError("Test failed without exception"));
-                    String errorText = formatError(caught);
-                    List<String> stack = filterStack(caught);
-                    String location = findLocation(caught, target[0]);
-                    results.add(new __JaResult(target[0], target[1], "fail", elapsed, errorText, location, stack));
-                    if (!jsonMode) {
-                        output.println("FAIL " + target[0] + "#" + target[1] + " (" + formatMs(elapsed) + "): " + errorText);
-                        for (int j = 0; j < stack.size(); j++) {
-                            output.println("    at " + stack.get(j));
+                        results.add(new __JaResult(target[0], target[1], "pass", elapsed, null, null, null));
+                        if (!jsonMode) {
+                            output.println("PASS " + target[0] + "#" + target[1] + " (" + formatMs(elapsed) + ")");
                         }
-                        Throwable cause = caught.getCause();
-                        if (cause != null && cause != caught) {
-                            output.println("    Caused by: " + formatError(cause));
+                    } else if (status == TestExecutionResult.Status.ABORTED) {
+                        counts[2]++;
+                        results.add(new __JaResult(target[0], target[1], "skip", elapsed, errorText, null, null));
+                        if (!jsonMode) {
+                            output.println("SKIP " + target[0] + "#" + target[1] + " (" + errorText + ")");
+                        }
+                    } else {
+                        counts[1]++;
+                        results.add(new __JaResult(target[0], target[1], "fail", elapsed, errorText, location, stack));
+                        if (!jsonMode) {
+                            printFailure(output, target[0], target[1], elapsed, errorText, stack, caught);
                         }
                     }
                 }
@@ -220,17 +186,7 @@ public final class __JaJUnitRunner {
             return;
         }
 
-        if (asJson) {
-            output.println(formatJson(passed, failed, skipped, totalNanos[0], results));
-        } else {
-            output.println();
-            if (skipped > 0) {
-                output.println(passed + " passed, " + failed + " failed, " + skipped + " skipped (" + formatMs(totalNanos[0]) + ")");
-            } else {
-                output.println(passed + " passed, " + failed + " failed (" + formatMs(totalNanos[0]) + ")");
-            }
-        }
-        output.flush();
+        printSummary(output, asJson, passed, failed, skipped, totalNanos[0], results);
         if (failed > 0) {
             System.exit(1);
         }
@@ -339,156 +295,4 @@ public final class __JaJUnitRunner {
         }
         return new String[] { className, label };
     }
-
-    private static String formatError(Throwable throwable) {
-        String message = throwable.getMessage();
-        if (message == null || message.isEmpty()) {
-            return throwable.getClass().getName();
-        }
-        return throwable.getClass().getName() + ": " + message;
-    }
-
-    private static boolean isRunnerFrame(String className) {
-        return "__JaJUnitRunner".equals(className)
-                || className.startsWith("__JaJUnitRunner$")
-                || className.startsWith("org.junit.platform.")
-                || className.startsWith("org.junit.jupiter.engine.")
-                || className.startsWith("org.junit.jupiter.api.Assertion")
-                || className.startsWith("org.junit.jupiter.api.Assertions")
-                || className.startsWith("jdk.internal.reflect.")
-                || className.startsWith("java.lang.reflect.");
-    }
-
-    private static List<String> filterStack(Throwable throwable) {
-        StackTraceElement[] stackTrace = throwable.getStackTrace();
-        List<String> filteredFrames = new ArrayList<String>();
-        for (int i = 0; i < stackTrace.length && filteredFrames.size() < 12; i++) {
-            StackTraceElement stackFrame = stackTrace[i];
-            if (isRunnerFrame(stackFrame.getClassName())) {
-                continue;
-            }
-            filteredFrames.add(stackFrame.toString());
-        }
-        return filteredFrames;
-    }
-
-    private static String findLocation(Throwable throwable, String testClass) {
-        StackTraceElement[] stackTrace = throwable.getStackTrace();
-        String fallback = null;
-        for (int i = 0; i < stackTrace.length; i++) {
-            StackTraceElement stackFrame = stackTrace[i];
-            if (isRunnerFrame(stackFrame.getClassName())) {
-                continue;
-            }
-            String fileName = stackFrame.getFileName();
-            int lineNumber = stackFrame.getLineNumber();
-            if (fileName != null && lineNumber > 0) {
-                String location = fileName + ":" + lineNumber;
-                if (stackFrame.getClassName().equals(testClass) || stackFrame.getClassName().startsWith(testClass + "$")) {
-                    return location;
-                }
-                if (fallback == null) {
-                    fallback = location;
-                }
-            }
-        }
-        return fallback;
-    }
-
-    private static String formatMs(long nanos) {
-        if (nanos < 1000000L) {
-            long hundredths = (nanos + 5000L) / 10000L;
-            return (hundredths / 100L) + "." + twoDigits(hundredths % 100L) + "ms";
-        }
-        long tenths = (nanos + 50000L) / 100000L;
-        return (tenths / 10L) + "." + (tenths % 10L) + "ms";
-    }
-
-    private static String formatDecimal2(long nanos) {
-        long hundredths = (nanos + 5000L) / 10000L;
-        return (hundredths / 100L) + "." + twoDigits(hundredths % 100L);
-    }
-
-    private static String twoDigits(long value) {
-        return value < 10L ? "0" + value : Long.toString(value);
-    }
-
-    private static String formatJson(int passed, int failed, int skipped, long totalNanos, List<__JaResult> results) {
-        StringBuilder builder = new StringBuilder();
-        builder.append("{\n");
-        builder.append("  \"passed\": ").append(passed).append(",\n");
-        builder.append("  \"failed\": ").append(failed).append(",\n");
-        if (skipped > 0) {
-            builder.append("  \"skipped\": ").append(skipped).append(",\n");
-        }
-        builder.append("  \"duration_ms\": ").append(formatDecimal2(totalNanos)).append(",\n");
-        builder.append("  \"tests\": [");
-        for (int i = 0; i < results.size(); i++) {
-            __JaResult result = results.get(i);
-            if (i > 0) {
-                builder.append(",");
-            }
-            builder.append("\n    {\n");
-            builder.append("      \"class\": ").append(jsonString(result.className)).append(",\n");
-            builder.append("      \"method\": ").append(jsonString(result.methodName)).append(",\n");
-            builder.append("      \"status\": ").append(jsonString(result.status)).append(",\n");
-            builder.append("      \"duration_ms\": ").append(formatDecimal2(result.durationNanos));
-            if ("fail".equals(result.status)) {
-                builder.append(",\n      \"error\": ").append(jsonString(result.error));
-                if (result.location != null) {
-                    builder.append(",\n      \"location\": ").append(jsonString(result.location));
-                }
-                if (result.stack != null && !result.stack.isEmpty()) {
-                    builder.append(",\n      \"stack\": [");
-                    for (int j = 0; j < result.stack.size(); j++) {
-                        if (j > 0) {
-                            builder.append(", ");
-                        }
-                        builder.append(jsonString(result.stack.get(j)));
-                    }
-                    builder.append("]");
-                }
-            } else if ("skip".equals(result.status) && result.error != null && !result.error.isEmpty()) {
-                builder.append(",\n      \"reason\": ").append(jsonString(result.error));
-            }
-            builder.append("\n    }");
-        }
-        if (!results.isEmpty()) {
-            builder.append("\n  ");
-        }
-        builder.append("]\n}");
-        return builder.toString();
-    }
-
-    private static String jsonString(String text) {
-        if (text == null) {
-            return "null";
-        }
-        StringBuilder builder = new StringBuilder(text.length() + 2);
-        builder.append('"');
-        for (int i = 0; i < text.length(); i++) {
-            char character = text.charAt(i);
-            switch (character) {
-                case '"': builder.append("\\\""); break;
-                case '\\': builder.append("\\\\"); break;
-                case '\b': builder.append("\\b"); break;
-                case '\f': builder.append("\\f"); break;
-                case '\n': builder.append("\\n"); break;
-                case '\r': builder.append("\\r"); break;
-                case '\t': builder.append("\\t"); break;
-                default:
-                    if (character < 0x20) {
-                        final String hexDigits = "0123456789abcdef";
-                        builder.append("\\u00");
-                        builder.append(hexDigits.charAt((character >> 4) & 0xf));
-                        builder.append(hexDigits.charAt(character & 0xf));
-                    } else {
-                        builder.append(character);
-                    }
-            }
-        }
-        builder.append('"');
-        return builder.toString();
-    }
-}
-`
+` + testRunnerReportJava + "}\n"

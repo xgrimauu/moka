@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -135,6 +136,69 @@ public final class Bench {
         }
     }
 
+    private record BuildResults(
+            double[] jaCold,
+            double[] gradleCold,
+            double[] jaEdit,
+            double[] gradleEdit,
+            double[] jaCached,
+            double[] gradleCached) {
+
+        void print(String editedFile) {
+            System.out.println("1. Cold build (no daemon, empty build cache):");
+            row("ja build (fat JAR)", jaCold);
+            row("gradle jar", gradleCold, jaCold);
+            System.out.println("\n2. Warm edited build (edit " + editedFile + ", median of " + jaEdit.length + "):");
+            row("ja build (fat JAR)", jaEdit);
+            row("gradle jar (config cache)", gradleEdit, jaEdit);
+            System.out.println("\n3. Cached build (no changes, median of " + jaCached.length + "):");
+            row("ja build (fat JAR)", jaCached);
+            row("gradle jar (config cache)", gradleCached, jaCached);
+        }
+    }
+
+    private BuildResults measureBuildSuite(
+            Path jaAppDir,
+            Path gradleAppDir,
+            Path jaEditFile,
+            Path gradleEditFile,
+            String jarPath,
+            int warmups,
+            IntFunction<String> sourceGen) throws IOException, InterruptedException {
+        resetJa();
+        Files.deleteIfExists(Path.of(jarPath));
+        resetGradle(gradleAppDir);
+        double[] jaCold = {ja(jaAppDir, "build", "-o", jarPath)};
+        double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", "jar")};
+
+        for (int i = 0; i < warmups; i++) {
+            String source = sourceGen.apply(100 + i);
+            Files.writeString(jaEditFile, source);
+            ja(jaAppDir, "build", "-o", jarPath);
+            Files.writeString(gradleEditFile, source);
+            time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        }
+
+        double[] jaEdit = new double[5];
+        double[] gradleEdit = new double[5];
+        for (int i = 0; i < 5; i++) {
+            String source = sourceGen.apply(200 + i);
+            Files.writeString(jaEditFile, source);
+            jaEdit[i] = ja(jaAppDir, "build", "-o", jarPath);
+            Files.writeString(gradleEditFile, source);
+            gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        }
+
+        time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        double[] jaCached = new double[5];
+        double[] gradleCached = new double[5];
+        for (int i = 0; i < 5; i++) {
+            jaCached[i] = ja(jaAppDir, "build", "-o", jarPath);
+            gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        }
+        return new BuildResults(jaCold, gradleCold, jaEdit, gradleEdit, jaCached, gradleCached);
+    }
+
     private void gson() throws Exception {
         Path jaAppDir = root.resolve("gson-app");
         Path gradleAppDir = root.resolve("gradle-gson-app");
@@ -150,35 +214,7 @@ public final class Bench {
             output(HttpBench.EXPECTED_BODY, jaAppDir, NO_ENV, java, "-jar", jarPath);
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "run");
 
-            resetJa();
-            Files.deleteIfExists(Path.of(jarPath));
-            resetGradle(gradleAppDir);
-            double[] jaCold = {ja(jaAppDir, "build", "-o", jarPath)};
-            double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", "jar")};
-
-            for (int i = 0; i < 2; i++) {
-                Files.writeString(jaMainFile, gsonSource(100 + i));
-                ja(jaAppDir, "build", "-o", jarPath);
-                Files.writeString(gradleMainFile, gsonSource(100 + i));
-                time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
-
-            double[] jaEdit = new double[5];
-            double[] gradleEdit = new double[5];
-            for (int i = 0; i < 5; i++) {
-                Files.writeString(jaMainFile, gsonSource(200 + i));
-                jaEdit[i] = ja(jaAppDir, "build", "-o", jarPath);
-                Files.writeString(gradleMainFile, gsonSource(200 + i));
-                gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
-
-            time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            double[] jaCached = new double[5];
-            double[] gradleCached = new double[5];
-            for (int i = 0; i < 5; i++) {
-                jaCached[i] = ja(jaAppDir, "build", "-o", jarPath);
-                gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
+            BuildResults builds = measureBuildSuite(jaAppDir, gradleAppDir, jaMainFile, gradleMainFile, jarPath, 2, Bench::gsonSource);
 
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             double[] jaEditRun = new double[3];
@@ -199,15 +235,7 @@ public final class Bench {
 
             System.out.println("=== Suite 2: Java with Maven Central Gson (gson-app vs gradle-gson-app) ===");
             System.out.println("=== VERIFIED: {\"author\":\"John Doe\"} on ja run, java -jar fat JAR and gradle run ===\n");
-            System.out.println("1. Cold build (no daemon, empty build cache):");
-            row("ja build (fat JAR)", jaCold);
-            row("gradle jar", gradleCold, jaCold);
-            System.out.println("\n2. Warm edited build (edit Main.java, median of 5):");
-            row("ja build (fat JAR)", jaEdit);
-            row("gradle jar (config cache)", gradleEdit, jaEdit);
-            System.out.println("\n3. Cached build (no changes, median of 5):");
-            row("ja build (fat JAR)", jaCached);
-            row("gradle jar (config cache)", gradleCached, jaCached);
+            builds.print("Main.java");
             System.out.println("\n4. Warm edited run (edit Main.java, median of 3):");
             row("ja run", jaEditRun);
             row("gradle run (config cache)", gradleEditRun, jaEditRun);
@@ -230,35 +258,7 @@ public final class Bench {
         String jaOriginal = Files.readString(jaAuthorFile);
         String gradleOriginal = Files.readString(gradleAuthorFile);
         try {
-            resetJa();
-            Files.deleteIfExists(Path.of(jarPath));
-            resetGradle(gradleAppDir);
-            double[] jaCold = {ja(jaAppDir, "build", "-o", jarPath)};
-            double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", "jar")};
-
-            for (int i = 0; i < 3; i++) {
-                Files.writeString(jaAuthorFile, authorSource(100 + i));
-                ja(jaAppDir, "build", "-o", jarPath);
-                Files.writeString(gradleAuthorFile, authorSource(100 + i));
-                time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
-
-            double[] jaEdit = new double[5];
-            double[] gradleEdit = new double[5];
-            for (int i = 0; i < 5; i++) {
-                Files.writeString(jaAuthorFile, authorSource(200 + i));
-                jaEdit[i] = ja(jaAppDir, "build", "-o", jarPath);
-                Files.writeString(gradleAuthorFile, authorSource(200 + i));
-                gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
-
-            time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            double[] jaCached = new double[5];
-            double[] gradleCached = new double[5];
-            for (int i = 0; i < 5; i++) {
-                jaCached[i] = ja(jaAppDir, "build", "-o", jarPath);
-                gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-            }
+            BuildResults builds = measureBuildSuite(jaAppDir, gradleAppDir, jaAuthorFile, gradleAuthorFile, jarPath, 3, Bench::authorSource);
 
             serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             double[] jaEditRun = new double[3];
@@ -285,15 +285,7 @@ public final class Bench {
 
             System.out.println("=== Suite 3: Multi-file 18-file HTTP server (ja-app vs gradle-app) ===");
             System.out.println("=== VERIFIED: GET /get returned HTTP 200 {\"author\":\"John Doe\"} on both ja and Gradle ===\n");
-            System.out.println("1. Cold build (no daemon, empty build cache):");
-            row("ja build (fat JAR)", jaCold);
-            row("gradle jar", gradleCold, jaCold);
-            System.out.println("\n2. Warm edited build (edit AuthorService.java, median of 5):");
-            row("ja build (fat JAR)", jaEdit);
-            row("gradle jar (config cache)", gradleEdit, jaEdit);
-            System.out.println("\n3. Cached build (no changes, median of 5):");
-            row("ja build (fat JAR)", jaCached);
-            row("gradle jar (config cache)", gradleCached, jaCached);
+            builds.print("AuthorService.java");
             System.out.println("\n4. Edit 1 file -> compile + start HTTP server + GET /get 200 (median of 3):");
             row("ja run", jaEditRun);
             row("gradle run (config cache)", gradleEditRun, jaEditRun);

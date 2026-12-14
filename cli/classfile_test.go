@@ -178,9 +178,9 @@ class SampleTest {
 }
 `
 	classesDir := compileFixture(t, jdk, "SampleTest.java", source)
-	methods, err := findTestMethods(classesDir)
+	methods, _, err := discoverTests(classesDir)
 	if err != nil {
-		t.Fatalf("findTestMethods: %v", err)
+		t.Fatalf("discoverTests: %v", err)
 	}
 
 	got := make([]string, len(methods))

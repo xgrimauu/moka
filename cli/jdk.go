@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -126,21 +127,12 @@ func readReleaseFile(home, javacPath string) (version string, major int, fingerp
 		}
 	}
 
-	version = runtimeVersion
-	if version == "" {
-		version = fullVersion
-	}
-	if version == "" {
-		version = javaVersion
-	}
+	version = cmp.Or(runtimeVersion, fullVersion, javaVersion)
 	if version == "" {
 		return "", 0, ""
 	}
 
-	major = parseMajorVersion(javaVersion)
-	if major == 0 {
-		major = parseMajorVersion(version)
-	}
+	major = cmp.Or(parseMajorVersion(javaVersion), parseMajorVersion(version))
 
 	hasher := sha256.New()
 	hasher.Write([]byte(javacPath))

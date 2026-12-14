@@ -10,10 +10,8 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaCompiler;
@@ -21,10 +19,6 @@ import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 
 public final class LintRunner {
-    private static final List<LintRule> ALL_RULES = List.of(
-            new UnusedImportRule(),
-            new WildcardImportRule());
-
     public record Result(boolean ok, List<LintDiagnostic> diagnostics) {
     }
 
@@ -60,15 +54,14 @@ public final class LintRunner {
             }
 
             if (!hasParseErrors && !enabledRules.isEmpty()) {
-                List<LintRule> activeRules = selectRules(enabledRules);
-                if (!activeRules.isEmpty()) {
+                boolean checkUnused = enabledRules.contains("unused-import");
+                boolean checkWildcard = enabledRules.contains("wildcard-import");
+                if (checkUnused || checkWildcard) {
                     Trees trees = Trees.instance(task);
                     DocTrees docTrees = DocTrees.instance(task);
                     for (CompilationUnitTree compilationUnit : parsedUnits) {
                         String filePath = resolveSourcePath(compilationUnit.getSourceFile());
-                        for (LintRule rule : activeRules) {
-                            rule.check(compilationUnit, filePath, trees, docTrees, diagnostics);
-                        }
+                        ImportChecks.check(compilationUnit, filePath, trees, docTrees, checkUnused, checkWildcard, diagnostics);
                     }
                 }
             }
@@ -79,17 +72,6 @@ public final class LintRunner {
         }
 
         return new Result(!compileError, diagnostics);
-    }
-
-    private static List<LintRule> selectRules(List<String> enabledNames) {
-        Set<String> enabledSet = new HashSet<>(enabledNames);
-        List<LintRule> selectedRules = new ArrayList<>();
-        for (LintRule rule : ALL_RULES) {
-            if (enabledSet.contains(rule.name())) {
-                selectedRules.add(rule);
-            }
-        }
-        return selectedRules;
     }
 
     private static boolean hasErrors(DiagnosticCollector<JavaFileObject> collector) {

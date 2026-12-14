@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,7 +93,7 @@ func loadManifest(projectDir string) (*Manifest, bool, error) {
 
 func validateLintConfig(manifest *Manifest) error {
 	for rule, raw := range manifest.Lint {
-		level, _, err := parseLintSetting(rule, raw)
+		level, err := parseLintSetting(rule, raw)
 		if err != nil {
 			return err
 		}
@@ -104,22 +106,22 @@ func validateLintConfig(manifest *Manifest) error {
 	return nil
 }
 
-func parseLintSetting(rule string, raw any) (level string, opts map[string]any, err error) {
+func parseLintSetting(rule string, raw any) (string, error) {
 	switch setting := raw.(type) {
 	case string:
-		return strings.ToLower(strings.TrimSpace(setting)), nil, nil
+		return strings.ToLower(strings.TrimSpace(setting)), nil
 	case map[string]any:
 		parsedLevel := "error"
 		if rawLevel, ok := setting["level"]; ok {
 			levelStr, ok := rawLevel.(string)
 			if !ok {
-				return "", nil, fmt.Errorf("lint.%s.level must be a string", rule)
+				return "", fmt.Errorf("lint.%s.level must be a string", rule)
 			}
 			parsedLevel = strings.ToLower(strings.TrimSpace(levelStr))
 		}
-		return parsedLevel, setting, nil
+		return parsedLevel, nil
 	default:
-		return "", nil, fmt.Errorf("lint.%s must be a level string or table", rule)
+		return "", fmt.Errorf("lint.%s must be a level string or table", rule)
 	}
 }
 
@@ -131,7 +133,7 @@ func manifestLintLevel(manifest *Manifest, rule string) (level string, configure
 	if !ok {
 		return "error", false
 	}
-	parsedLevel, _, err := parseLintSetting(rule, raw)
+	parsedLevel, err := parseLintSetting(rule, raw)
 	if err != nil {
 		return "error", false
 	}
@@ -171,12 +173,7 @@ func saveManifest(projectDir string, manifest *Manifest) error {
 			builder.WriteByte('\n')
 		}
 		fmt.Fprintf(&builder, "[%s]\n", section)
-		keys := make([]string, 0, len(entries))
-		for key := range entries {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
+		for _, key := range slices.Sorted(maps.Keys(entries)) {
 			fmt.Fprintf(&builder, "%s = %s\n", formatTomlKey(key), strconv.Quote(entries[key]))
 		}
 		wroteTop = true
@@ -193,12 +190,7 @@ func saveManifest(projectDir string, manifest *Manifest) error {
 			builder.WriteByte('\n')
 		}
 		builder.WriteString("[lint]\n")
-		keys := make([]string, 0, len(manifest.Lint))
-		for key := range manifest.Lint {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
+		for _, key := range slices.Sorted(maps.Keys(manifest.Lint)) {
 			fmt.Fprintf(&builder, "%s = %s\n", formatTomlKey(key), formatTomlValue(manifest.Lint[key]))
 		}
 	}
@@ -338,11 +330,7 @@ func formatTomlValue(raw any) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]"
 	case map[string]any:
-		keys := make([]string, 0, len(value))
-		for key := range value {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
+		keys := slices.Sorted(maps.Keys(value))
 		parts := make([]string, len(keys))
 		for i, key := range keys {
 			parts[i] = fmt.Sprintf("%s = %s", formatTomlKey(key), formatTomlValue(value[key]))
@@ -458,32 +446,17 @@ func writeFileAtomic(path string, data []byte) error {
 // computeRemoteManifestHash hashes all remote dependency declarations across
 // the root manifest and any transitive local source manifests so ja.lock knows
 // when remote resolution must re-run.
-func computeRemoteManifestHash(projectDir string, root *Manifest) (string, error) {
+func computeRemoteManifestHash(projectDir string, root *Manifest) (string, bool, error) {
 	if root == nil {
-		return "", nil
+		return "", false, nil
 	}
 	var entries []string
 	visited := make(map[string]bool)
 
 	var walk func(dir string, manifest *Manifest) error
-	walk = func(dir string, manifest *Manifest) error {
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
-			return err
-		}
-		if visited[absDir] {
-			return nil
-		}
-		visited[absDir] = true
-
-		depNames := make([]string, 0, len(manifest.Dependencies))
-		for depName := range manifest.Dependencies {
-			depNames = append(depNames, depName)
-		}
-		sort.Strings(depNames)
-
-		for _, name := range depNames {
-			spec := strings.TrimSpace(manifest.Dependencies[name])
+	walkDeps := func(absDir string, deps map[string]string, gitPrefix string) error {
+		for _, name := range slices.Sorted(maps.Keys(deps)) {
+			spec := strings.TrimSpace(deps[name])
 			if isLocalDepSpec(absDir, spec) {
 				localPath := resolveLocalPath(absDir, spec)
 				if isExistingDir(localPath) {
@@ -499,96 +472,17 @@ func computeRemoteManifestHash(projectDir string, root *Manifest) (string, error
 				}
 				continue
 			}
-			entries = append(entries, "git:"+name+"="+spec)
-		}
-
-		mvnKeys := make([]string, 0, len(manifest.Maven))
-		for coordKey := range manifest.Maven {
-			mvnKeys = append(mvnKeys, coordKey)
-		}
-		sort.Strings(mvnKeys)
-		for _, coordKey := range mvnKeys {
-			entries = append(entries, "maven:"+coordKey+"="+strings.TrimSpace(manifest.Maven[coordKey]))
-		}
-
-		procKeys := make([]string, 0, len(manifest.Processors))
-		for procKey := range manifest.Processors {
-			procKeys = append(procKeys, procKey)
-		}
-		sort.Strings(procKeys)
-		for _, procKey := range procKeys {
-			spec := strings.TrimSpace(manifest.Processors[procKey])
-			if !isLocalDepSpec(absDir, spec) {
-				entries = append(entries, "proc:"+procKey+"="+spec)
-			}
+			entries = append(entries, gitPrefix+name+"="+spec)
 		}
 		return nil
 	}
+	addMavenEntries := func(mavenMap map[string]string, prefix string) {
+		for _, coordKey := range slices.Sorted(maps.Keys(mavenMap)) {
+			entries = append(entries, prefix+coordKey+"="+strings.TrimSpace(mavenMap[coordKey]))
+		}
+	}
 
-	if err := walk(projectDir, root); err != nil {
-		return "", err
-	}
-	if len(root.Test.Dependencies) > 0 {
-		absRoot, err := filepath.Abs(projectDir)
-		if err != nil {
-			return "", err
-		}
-		testNames := make([]string, 0, len(root.Test.Dependencies))
-		for depName := range root.Test.Dependencies {
-			testNames = append(testNames, depName)
-		}
-		sort.Strings(testNames)
-		for _, name := range testNames {
-			spec := strings.TrimSpace(root.Test.Dependencies[name])
-			if isLocalDepSpec(absRoot, spec) {
-				localPath := resolveLocalPath(absRoot, spec)
-				if isExistingDir(localPath) {
-					subManifest, ok, err := loadManifest(localPath)
-					if err != nil {
-						return "", err
-					}
-					if ok {
-						if err := walk(localPath, subManifest); err != nil {
-							return "", err
-						}
-					}
-				}
-				continue
-			}
-			entries = append(entries, "test-git:"+name+"="+spec)
-		}
-	}
-	if len(root.Test.Maven) > 0 {
-		testMvnKeys := make([]string, 0, len(root.Test.Maven))
-		for coordKey := range root.Test.Maven {
-			testMvnKeys = append(testMvnKeys, coordKey)
-		}
-		sort.Strings(testMvnKeys)
-		for _, coordKey := range testMvnKeys {
-			entries = append(entries, "test-maven:"+coordKey+"="+strings.TrimSpace(root.Test.Maven[coordKey]))
-		}
-	}
-	sort.Strings(entries)
-	hasher := sha256.New()
-	hasher.Write([]byte("ja-lock-v" + strconv.Itoa(lockVersion) + "\n"))
-	for _, entry := range entries {
-		hasher.Write([]byte(entry))
-		hasher.Write([]byte{'\n'})
-	}
-	return hex.EncodeToString(hasher.Sum(nil))[:32], nil
-}
-
-func hasRemoteDeps(projectDir string, root *Manifest) (bool, error) {
-	if root == nil {
-		return false, nil
-	}
-	visited := make(map[string]bool)
-	var found bool
-	var walk func(dir string, manifest *Manifest) error
 	walk = func(dir string, manifest *Manifest) error {
-		if found {
-			return nil
-		}
 		absDir, err := filepath.Abs(dir)
 		if err != nil {
 			return err
@@ -597,71 +491,43 @@ func hasRemoteDeps(projectDir string, root *Manifest) (bool, error) {
 			return nil
 		}
 		visited[absDir] = true
-		if len(manifest.Maven) > 0 {
-			found = true
-			return nil
+
+		if err := walkDeps(absDir, manifest.Dependencies, "git:"); err != nil {
+			return err
 		}
-		for _, spec := range manifest.Processors {
-			if !isLocalDepSpec(absDir, strings.TrimSpace(spec)) {
-				found = true
-				return nil
-			}
-		}
-		for _, spec := range manifest.Dependencies {
-			spec = strings.TrimSpace(spec)
+		addMavenEntries(manifest.Maven, "maven:")
+		for _, procKey := range slices.Sorted(maps.Keys(manifest.Processors)) {
+			spec := strings.TrimSpace(manifest.Processors[procKey])
 			if !isLocalDepSpec(absDir, spec) {
-				found = true
-				return nil
-			}
-			localPath := resolveLocalPath(absDir, spec)
-			if isExistingDir(localPath) {
-				subManifest, ok, err := loadManifest(localPath)
-				if err != nil {
-					return err
-				}
-				if ok {
-					if err := walk(localPath, subManifest); err != nil {
-						return err
-					}
-				}
+				entries = append(entries, "proc:"+procKey+"="+spec)
 			}
 		}
 		return nil
 	}
-	if err := walk(projectDir, root); err != nil {
-		return false, err
+
+	absRoot, err := filepath.Abs(projectDir)
+	if err != nil {
+		return "", false, err
 	}
-	if !found && len(root.Test.Maven) > 0 {
-		return true, nil
+	if err := walk(absRoot, root); err != nil {
+		return "", false, err
 	}
-	if !found && len(root.Test.Dependencies) > 0 {
-		absRoot, err := filepath.Abs(projectDir)
-		if err != nil {
-			return false, err
-		}
-		for _, spec := range root.Test.Dependencies {
-			spec = strings.TrimSpace(spec)
-			if !isLocalDepSpec(absRoot, spec) {
-				return true, nil
-			}
-			localPath := resolveLocalPath(absRoot, spec)
-			if isExistingDir(localPath) {
-				subManifest, ok, err := loadManifest(localPath)
-				if err != nil {
-					return false, err
-				}
-				if ok {
-					if err := walk(localPath, subManifest); err != nil {
-						return false, err
-					}
-					if found {
-						return true, nil
-					}
-				}
-			}
-		}
+	if err := walkDeps(absRoot, root.Test.Dependencies, "test-git:"); err != nil {
+		return "", false, err
 	}
-	return found, nil
+	addMavenEntries(root.Test.Maven, "test-maven:")
+
+	if len(entries) == 0 {
+		return "", false, nil
+	}
+	sort.Strings(entries)
+	hasher := sha256.New()
+	hasher.Write([]byte("ja-lock-v" + strconv.Itoa(lockVersion) + "\n"))
+	for _, entry := range entries {
+		hasher.Write([]byte(entry))
+		hasher.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(hasher.Sum(nil))[:32], true, nil
 }
 
 func isLocalDepSpec(baseDir, spec string) bool {

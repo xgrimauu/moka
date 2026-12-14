@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -127,11 +129,7 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 		processorPaths = deps.ProcessorPaths()
 	}
 
-	xlintFlag := buildXLintFlag(manifest)
-	javacOptions := []string{"-encoding", "UTF-8", "-parameters", xlintFlag}
-	if len(classpaths) > 0 {
-		javacOptions = append(javacOptions, "-cp", strings.Join(classpaths, string(os.PathListSeparator)))
-	}
+	var outDir, generatedDir string
 	if len(processorPaths) > 0 {
 		tempRoot := filepath.Join(cacheDir, "tmp")
 		if err := os.MkdirAll(tempRoot, 0o755); err != nil {
@@ -142,32 +140,20 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 			return LintResult{}, err
 		}
 		defer os.RemoveAll(tempDir)
-		generatedDir := filepath.Join(tempDir, "generated")
+		generatedDir = filepath.Join(tempDir, "generated")
 		if err := os.MkdirAll(generatedDir, 0o755); err != nil {
 			return LintResult{}, err
 		}
-		javacOptions = append(javacOptions,
-			"-d", tempDir,
-			"-proc:full",
-			"-processorpath", strings.Join(processorPaths, string(os.PathListSeparator)),
-			"-s", generatedDir,
-		)
-	} else {
-		javacOptions = append(javacOptions, "-proc:none")
+		outDir = tempDir
 	}
-	if effectiveRelease != "" {
-		javacOptions = append(javacOptions, "--release", effectiveRelease)
-	}
-	if options.EnablePreview {
-		javacOptions = append(javacOptions, "--enable-preview")
-	}
+	javacOptions := buildJavacOptions(outDir, classpaths, processorPaths, generatedDir, effectiveRelease, options.EnablePreview, buildXLintFlag(manifest))
 
 	activeRules := activeWorkerLintRules(manifest)
 	var response workerResponse
 	usedWorker := false
 
 	if !options.NoDaemon {
-		daemonResponse, err := lintViaDaemon(jdk, cacheDir, javacOptions, activeRules, filesToCompile)
+		daemonResponse, err := sendDaemonRequest(jdk, cacheDir, encodeLintRequest(javacOptions, activeRules, filesToCompile))
 		if err == nil {
 			response = daemonResponse
 			usedWorker = true
@@ -227,28 +213,14 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 func buildXLintFlag(manifest *Manifest) string {
 	parts := []string{"all", "-processing"}
 	if manifest != nil && len(manifest.Lint) > 0 {
-		rules := make([]string, 0, len(manifest.Lint))
-		for rule := range manifest.Lint {
-			rules = append(rules, rule)
-		}
-		sort.Strings(rules)
-		for _, rule := range rules {
+		for _, rule := range slices.Sorted(maps.Keys(manifest.Lint)) {
 			level, _ := manifestLintLevel(manifest, rule)
-			if level == "off" && !isWorkerLintRule(rule) {
+			if level == "off" && !slices.Contains(builtinWorkerLintRules, rule) {
 				parts = append(parts, "-"+strings.TrimPrefix(rule, "-"))
 			}
 		}
 	}
 	return "-Xlint:" + strings.Join(parts, ",")
-}
-
-func isWorkerLintRule(name string) bool {
-	for _, rule := range builtinWorkerLintRules {
-		if rule == name {
-			return true
-		}
-	}
-	return false
 }
 
 func activeWorkerLintRules(manifest *Manifest) []string {

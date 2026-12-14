@@ -48,7 +48,7 @@ public class ExtraB {
 `)
 
 	// Initial full compile.
-	initialResult, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{})
+	initialResult, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("initial compile: %v", err)
 	}
@@ -68,7 +68,7 @@ public class Greeter {
 }
 `)
 
-	incrementalResult, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{})
+	incrementalResult, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("incremental compile: %v", err)
 	}
@@ -116,7 +116,7 @@ public class Unrelated3 { public static int v() { return 3; } }
 public class Unrelated4 { public static int v() { return 4; } }
 `)
 
-	if _, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{}); err != nil {
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
 		t.Fatalf("initial compile: %v", err)
 	}
 
@@ -126,7 +126,7 @@ public class Greeter {
     public static String greet(String name, int times) { return name.repeat(times); }
 }
 `)
-	if _, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{}); err == nil {
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil {
 		t.Fatal("expected compilation failure in dependent Main.java after breaking Greeter signature")
 	} else if !strings.Contains(err.Error(), "Main.java") {
 		t.Fatalf("expected error in Main.java, got: %v", err)
@@ -140,7 +140,7 @@ public class Main {
     }
 }
 `)
-	result, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{})
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("compile after fixing caller: %v", err)
 	}
@@ -191,7 +191,7 @@ public class Constants {
 }
 `)
 
-	result, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{})
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("compile after constant change: %v", err)
 	}
@@ -226,13 +226,13 @@ public class Dep { public static String v() { return "ok"; } }
 public class Other {}
 `)
 
-	if _, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{}); err != nil {
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
 		t.Fatalf("initial compile: %v", err)
 	}
 	if err := os.Remove(filepath.Join(projDir, "src/main/app/Dep.java")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{}); err == nil {
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil {
 		t.Fatal("expected compile error after deleting referenced Dep.java")
 	}
 }
@@ -259,13 +259,13 @@ public class Service { public static String msg() { return "one"; } }
 	writeJavaFile(t, projDir, "src/main/B.java", `package com.flat; public class B {}`)
 	writeJavaFile(t, projDir, "src/main/C.java", `package com.flat; public class C {}`)
 
-	if _, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{}); err != nil {
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
 		t.Fatalf("initial compile: %v", err)
 	}
 	writeJavaFile(t, projDir, "src/main/Service.java", `package com.flat;
 public class Service { public static String msg() { return "two"; } }
 `)
-	result, err := compileTarget(jdk, cacheDir, projDir, CompileOptions{})
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
 	if err != nil {
 		t.Fatalf("incremental compile on flat layout: %v", err)
 	}

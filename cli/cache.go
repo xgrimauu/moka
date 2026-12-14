@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,30 +47,34 @@ func resolveCacheDir() (string, error) {
 	return fallbackDir, nil
 }
 
+func writeHashField(w io.Writer, value string) {
+	_, _ = io.WriteString(w, strconv.Itoa(len(value)))
+	_, _ = w.Write([]byte{':'})
+	_, _ = io.WriteString(w, value)
+	_, _ = w.Write([]byte{0})
+}
+
+func writeHashBytes(w io.Writer, value []byte) {
+	_, _ = io.WriteString(w, strconv.Itoa(len(value)))
+	_, _ = w.Write([]byte{':'})
+	_, _ = w.Write(value)
+	_, _ = w.Write([]byte{0})
+}
+
 func computeBuildKey(jdk JDK, sources []sourceFile, options CompileOptions, classpathTokens ...string) string {
 	hasher := sha256.New()
-	writeField := func(value string) {
-		hasher.Write([]byte(strconv.Itoa(len(value))))
-		hasher.Write([]byte{':'})
-		hasher.Write([]byte(value))
-		hasher.Write([]byte{0})
-	}
-
-	writeField(cacheFormatVersion)
-	writeField(jdk.Fingerprint)
-	writeField(options.Release)
-	writeField(strconv.FormatBool(options.EnablePreview))
-	writeField(strconv.Itoa(len(classpathTokens)))
+	writeHashField(hasher, cacheFormatVersion)
+	writeHashField(hasher, jdk.Fingerprint)
+	writeHashField(hasher, options.Release)
+	writeHashField(hasher, strconv.FormatBool(options.EnablePreview))
+	writeHashField(hasher, strconv.Itoa(len(classpathTokens)))
 	for _, token := range classpathTokens {
-		writeField(token)
+		writeHashField(hasher, token)
 	}
-	writeField(strconv.Itoa(len(sources)))
+	writeHashField(hasher, strconv.Itoa(len(sources)))
 	for _, source := range sources {
-		writeField(source.RelPath)
-		hasher.Write([]byte(strconv.Itoa(len(source.Bytes))))
-		hasher.Write([]byte{':'})
-		hasher.Write(source.Bytes)
-		hasher.Write([]byte{0})
+		writeHashField(hasher, source.RelPath)
+		writeHashBytes(hasher, source.Bytes)
 	}
 
 	sum := hasher.Sum(nil)

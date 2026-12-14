@@ -2,6 +2,8 @@
 
 ## Context and goal
 
+Read [MANIFESTO.md](MANIFESTO.md) for the core principles and [docs/agents.md](docs/agents.md) when writing application code in a `ja` project.
+
 `ja` is a fast, opinionated Java toolchain built from scratch for the agentic era. It gives Java the edit, compile, and run speed of Go or C while keeping Java's language semantics and the OpenJDK runtime.
 
 Most delay in Java projects comes from Gradle and Maven, imperative Groovy or Kotlin build scripts, deep transitive dependency trees, reflection frameworks that scan classpaths at startup, and multi-gigabyte build daemons. Plain Java bytecode on OpenJDK starts in tens of milliseconds and provides virtual threads, ZGC, just-in-time optimization, and `java.base`.

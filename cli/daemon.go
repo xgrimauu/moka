@@ -16,12 +16,26 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 //go:embed worker/ja-worker.jar
 var workerJarBytes []byte
+
+var (
+	workerJarHashOnce sync.Once
+	workerJarHashHex  string
+)
+
+func workerJarHash() string {
+	workerJarHashOnce.Do(func() {
+		sum := sha256.Sum256(workerJarBytes)
+		workerJarHashHex = hex.EncodeToString(sum[:])[:16]
+	})
+	return workerJarHashHex
+}
 
 const workerMainClass = "worker.JaWorker"
 
@@ -30,7 +44,6 @@ type DaemonStatus struct {
 	PID        int    `json:"pid,omitempty"`
 	SocketPath string `json:"socket_path"`
 	JDKVersion string `json:"jdk_version"`
-	JDKHome    string `json:"jdk_home"`
 }
 
 type workerResponse struct {
@@ -52,7 +65,7 @@ func workerInstanceID(cacheDir string, jdk JDK) string {
 	hasher.Write([]byte{0})
 	hasher.Write([]byte(jdk.Fingerprint))
 	hasher.Write([]byte{0})
-	hasher.Write(workerJarBytes)
+	hasher.Write([]byte(workerJarHash()))
 	return hex.EncodeToString(hasher.Sum(nil))[:12]
 }
 
@@ -78,10 +91,7 @@ func workerLogPath(cacheDir string, jdk JDK) string {
 }
 
 func ensureWorkerJar(cacheDir string) (string, error) {
-	sum := sha256.Sum256(workerJarBytes)
-	workerHash := hex.EncodeToString(sum[:])[:16]
-
-	jarPath := filepath.Join(cacheDir, "worker", "ja-worker-"+workerHash+".jar")
+	jarPath := filepath.Join(cacheDir, "worker", "ja-worker-"+workerJarHash()+".jar")
 	if info, err := os.Stat(jarPath); err == nil && info.Size() == int64(len(workerJarBytes)) {
 		return jarPath, nil
 	}
@@ -282,7 +292,6 @@ func ensureDaemonRunning(jdk JDK, cacheDir string) (string, error) {
 				PID:        cmd.Process.Pid,
 				SocketPath: socketPath,
 				JDKVersion: jdk.Version,
-				JDKHome:    jdk.Home,
 			}
 			if encoded, err := json.Marshal(info); err == nil {
 				_ = os.WriteFile(workerInfoPath(cacheDir, jdk), encoded, 0o644)
@@ -307,27 +316,11 @@ func ensureDaemonRunning(jdk JDK, cacheDir string) (string, error) {
 	return "", daemonUnavailableError{err: errors.New("timed out waiting for compiler daemon")}
 }
 
-func compileViaDaemon(jdk JDK, cacheDir string, options, files []string) (workerResponse, error) {
+func sendDaemonRequest(jdk JDK, cacheDir, request string) (workerResponse, error) {
 	socketPath, err := ensureDaemonRunning(jdk, cacheDir)
 	if err != nil {
 		return workerResponse{}, err
 	}
-
-	request := encodeCompileRequest(options, files)
-	responseLine, err := sendWorkerLine(socketPath, request, 60*time.Second)
-	if err != nil {
-		return workerResponse{}, daemonUnavailableError{err: err}
-	}
-	return decodeCompileResponse(responseLine)
-}
-
-func lintViaDaemon(jdk JDK, cacheDir string, options, rules, files []string) (workerResponse, error) {
-	socketPath, err := ensureDaemonRunning(jdk, cacheDir)
-	if err != nil {
-		return workerResponse{}, err
-	}
-
-	request := encodeLintRequest(options, rules, files)
 	responseLine, err := sendWorkerLine(socketPath, request, 60*time.Second)
 	if err != nil {
 		return workerResponse{}, daemonUnavailableError{err: err}
@@ -341,7 +334,19 @@ func lintViaStdio(jdk JDK, cacheDir string, options, rules, files []string) (wor
 		return workerResponse{}, err
 	}
 	defer worker.Close()
-	return worker.Lint(options, rules, files)
+	return worker.sendRequest(encodeLintRequest(options, rules, files))
+}
+
+func readSavedDaemonPID(cacheDir string, jdk JDK) int {
+	raw, err := os.ReadFile(workerInfoPath(cacheDir, jdk))
+	if err != nil {
+		return 0
+	}
+	var saved DaemonStatus
+	if json.Unmarshal(raw, &saved) != nil {
+		return 0
+	}
+	return saved.PID
 }
 
 func getDaemonStatus(jdk JDK, cacheDir string) DaemonStatus {
@@ -349,31 +354,17 @@ func getDaemonStatus(jdk JDK, cacheDir string) DaemonStatus {
 	status := DaemonStatus{
 		SocketPath: socketPath,
 		JDKVersion: jdk.Version,
-		JDKHome:    jdk.Home,
-	}
-	if raw, err := os.ReadFile(workerInfoPath(cacheDir, jdk)); err == nil {
-		var saved DaemonStatus
-		if json.Unmarshal(raw, &saved) == nil {
-			status.PID = saved.PID
-		}
 	}
 	if pingWorker(socketPath) == nil {
 		status.Running = true
-	} else {
-		status.PID = 0
+		status.PID = readSavedDaemonPID(cacheDir, jdk)
 	}
 	return status
 }
 
 func stopDaemon(jdk JDK, cacheDir string) (bool, error) {
 	socketPath := workerSocketPath(cacheDir, jdk)
-	var savedPID int
-	if raw, err := os.ReadFile(workerInfoPath(cacheDir, jdk)); err == nil {
-		var saved DaemonStatus
-		if json.Unmarshal(raw, &saved) == nil {
-			savedPID = saved.PID
-		}
-	}
+	savedPID := readSavedDaemonPID(cacheDir, jdk)
 
 	stopped := false
 	if response, err := sendWorkerLine(socketPath, "STOP\n", 1*time.Second); err == nil && response == "BYE" {
@@ -448,19 +439,8 @@ func (worker *StdioWorker) Ping() error {
 	return nil
 }
 
-func (worker *StdioWorker) Compile(options, files []string) (workerResponse, error) {
-	if _, err := io.WriteString(worker.stdin, encodeCompileRequest(options, files)); err != nil {
-		return workerResponse{}, err
-	}
-	line, err := worker.stdout.ReadString('\n')
-	if err != nil {
-		return workerResponse{}, err
-	}
-	return decodeCompileResponse(line)
-}
-
-func (worker *StdioWorker) Lint(options, rules, files []string) (workerResponse, error) {
-	if _, err := io.WriteString(worker.stdin, encodeLintRequest(options, rules, files)); err != nil {
+func (worker *StdioWorker) sendRequest(request string) (workerResponse, error) {
+	if _, err := io.WriteString(worker.stdin, request); err != nil {
 		return workerResponse{}, err
 	}
 	line, err := worker.stdout.ReadString('\n')
