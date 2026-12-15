@@ -28,7 +28,7 @@ func TestCLITestOnlyReadsSrcTest(t *testing.T) {
 	cacheDir := t.TempDir()
 	projectDir := t.TempDir()
 
-	writeJavaFile(t, projectDir, "ja.toml", "name = \"only-src-test\"\njava = 21\n")
+	writeJavaFile(t, projectDir, "moka.toml", "name = \"only-src-test\"\njava = 21\n")
 	writeJavaFile(t, projectDir, "src/main/App.java", `package app;
 
 public class App {
@@ -174,7 +174,7 @@ public class MathTest {
 			t.Fatalf("missing %q in stdout:\n%s", expected, stdout)
 		}
 	}
-	if strings.Contains(stdout, "__JaTestRunner") || strings.Contains(stdout, "__JaTestBridge") {
+	if strings.Contains(stdout, "__MokaTestRunner") || strings.Contains(stdout, "__MokaTestBridge") {
 		t.Fatalf("internal runner frames should be filtered from stack trace:\n%s", stdout)
 	}
 
@@ -231,7 +231,7 @@ class GreetTest {
 	if exitCode != 0 || !strings.Contains(stdout, "2 passed, 0 failed") {
 		t.Fatalf("initial run failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
-	if !strings.Contains(stderr, "ja: main ") || !strings.Contains(stderr, "test ") || !strings.Contains(stderr, "runner ") {
+	if !strings.Contains(stderr, "moka: main ") || !strings.Contains(stderr, "test ") || !strings.Contains(stderr, "runner ") {
 		t.Fatalf("expected full timing breakdown, got %q", stderr)
 	}
 
@@ -332,7 +332,7 @@ func TestCLITestNoTestsAndTestOnlyProject(t *testing.T) {
 	testOnlyDir := t.TempDir()
 	writeJavaFile(t, testOnlyDir, "src/test/StandaloneTest.java", `class StandaloneTest {
     void testStandalone() {
-        assert "ja".length() == 2;
+        assert "moka".length() == 4;
     }
 }
 `)
@@ -348,7 +348,7 @@ func TestCLITestWithLocalDependency(t *testing.T) {
 	libDir := root + "/mylib"
 	appDir := root + "/myapp"
 
-	writeJavaFile(t, libDir, "ja.toml", "name = \"mylib\"\njava = 21\n")
+	writeJavaFile(t, libDir, "moka.toml", "name = \"mylib\"\njava = 21\n")
 	writeJavaFile(t, libDir, "src/main/mylib/Strings.java", `package mylib;
 
 public class Strings {
@@ -358,7 +358,7 @@ public class Strings {
 }
 `)
 
-	writeJavaFile(t, appDir, "ja.toml", "name = \"myapp\"\njava = 21\n\n[dependencies]\nmylib = \"../mylib\"\n")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"myapp\"\njava = 21\n\n[dependencies]\nmylib = \"../mylib\"\n")
 	writeJavaFile(t, appDir, "src/main/app/Banner.java", `package app;
 
 import mylib.Strings;
@@ -375,7 +375,7 @@ import mylib.Strings;
 
 class BannerTest {
     void testBannerUsesDep() {
-        assert Banner.render("ja").equals("HI JA!");
+        assert Banner.render("moka").equals("HI MOKA!");
         assert Strings.shout("ok").equals("OK!");
     }
 }
@@ -396,7 +396,7 @@ func TestCLITestOnlyDependencyAndExclusionFromFatJar(t *testing.T) {
 	helperDir := filepath.Join(root, "testutil")
 	appDir := filepath.Join(root, "myapp")
 
-	writeJavaFile(t, helperDir, "ja.toml", "name = \"testutil\"\njava = 21\n")
+	writeJavaFile(t, helperDir, "moka.toml", "name = \"testutil\"\njava = 21\n")
 	writeJavaFile(t, helperDir, "src/main/testutil/Check.java", `package testutil;
 
 public final class Check {
@@ -408,7 +408,7 @@ public final class Check {
 }
 `)
 
-	writeJavaFile(t, appDir, "ja.toml", "name = \"myapp\"\njava = 21\nmain = \"app.Main\"\n")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"myapp\"\njava = 21\nmain = \"app.Main\"\n")
 	writeJavaFile(t, appDir, "src/main/app/Main.java", `package app;
 
 public class Main {
@@ -436,33 +436,33 @@ class MainTest {
 	}
 	defer func() { _ = os.Chdir(originalWorkDir) }()
 
-	// ja add --test ../testutil adds under [test.dependencies].
+	// moka add --test ../testutil adds under [test.dependencies].
 	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "add", "--test", "../testutil")
 	if exitCode != 0 || !strings.Contains(stdout, "added test testutil") {
-		t.Fatalf("ja add --test failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("moka add --test failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
-	tomlRaw, err := os.ReadFile(filepath.Join(appDir, "ja.toml"))
+	tomlRaw, err := os.ReadFile(filepath.Join(appDir, "moka.toml"))
 	if err != nil || !strings.Contains(string(tomlRaw), "[test.dependencies]") {
-		t.Fatalf("expected [test.dependencies] in ja.toml, err=%v raw=%s", err, string(tomlRaw))
+		t.Fatalf("expected [test.dependencies] in moka.toml, err=%v raw=%s", err, string(tomlRaw))
 	}
 
-	// ja test compiles and runs using testutil.
+	// moka test compiles and runs using testutil.
 	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "test")
 	if exitCode != 0 || !strings.Contains(stdout, "PASS app.MainTest#testUsesTestOnlyDep") {
-		t.Fatalf("ja test with test.dependencies failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("moka test with test.dependencies failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 
-	// ja deps lists test-dir kind.
+	// moka deps lists test-dir kind.
 	exitCode, depsStdout, stderr := execCLI(t, cacheDir, "", "deps")
 	if exitCode != 0 || !strings.Contains(depsStdout, "test-dir") || !strings.Contains(depsStdout, "testutil") {
-		t.Fatalf("unexpected ja deps output: code=%d out=%q err=%q", exitCode, depsStdout, stderr)
+		t.Fatalf("unexpected moka deps output: code=%d out=%q err=%q", exitCode, depsStdout, stderr)
 	}
 
-	// ja build must NOT include testutil classes in production fat JAR.
+	// moka build must NOT include testutil classes in production fat JAR.
 	fatJar := filepath.Join(appDir, "myapp.jar")
 	exitCode, _, stderr = execCLI(t, cacheDir, "", "build", "-o", fatJar)
 	if exitCode != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", exitCode, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", exitCode, stderr)
 	}
 	zipReader, err := zip.OpenReader(fatJar)
 	if err != nil {

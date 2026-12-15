@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-//go:embed worker/ja-worker.jar
+//go:embed worker/moka-worker.jar
 var workerJarBytes []byte
 
 var (
@@ -37,7 +37,7 @@ func workerJarHash() string {
 	return workerJarHashHex
 }
 
-const workerMainClass = "worker.JaWorker"
+const workerMainClass = "worker.MokaWorker"
 
 type DaemonStatus struct {
 	Running    bool   `json:"running"`
@@ -75,7 +75,7 @@ func workerSocketPath(cacheDir string, jdk JDK) string {
 	if len(candidate) <= 95 {
 		return candidate
 	}
-	return filepath.Join("/tmp", fmt.Sprintf("ja-%d-%s.sock", os.Getuid(), instanceID))
+	return filepath.Join("/tmp", fmt.Sprintf("moka-%d-%s.sock", os.Getuid(), instanceID))
 }
 
 func workerInfoPath(cacheDir string, jdk JDK) string {
@@ -91,7 +91,7 @@ func workerLogPath(cacheDir string, jdk JDK) string {
 }
 
 func ensureWorkerJar(cacheDir string) (string, error) {
-	jarPath := filepath.Join(cacheDir, "worker", "ja-worker-"+workerJarHash()+".jar")
+	jarPath := filepath.Join(cacheDir, "worker", "moka-worker-"+workerJarHash()+".jar")
 	if info, err := os.Stat(jarPath); err == nil && info.Size() == int64(len(workerJarBytes)) {
 		return jarPath, nil
 	}
@@ -191,7 +191,7 @@ func pingWorker(socketPath string) error {
 }
 
 func daemonIdleSeconds() int {
-	if raw := strings.TrimSpace(os.Getenv("JA_DAEMON_IDLE_SECONDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("MOKA_DAEMON_IDLE_SECONDS")); raw != "" {
 		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 0 {
 			return seconds
 		}
@@ -202,7 +202,7 @@ func daemonIdleSeconds() int {
 func probeUnixSockets(cacheDir string) error {
 	probePath := filepath.Join(cacheDir, fmt.Sprintf("probe-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
 	if len(probePath) > 95 {
-		probePath = filepath.Join("/tmp", fmt.Sprintf("ja-probe-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
+		probePath = filepath.Join("/tmp", fmt.Sprintf("moka-probe-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
 	}
 	_ = os.Remove(probePath)
 	listener, err := net.Listen("unix", probePath)
@@ -392,7 +392,7 @@ func stopDaemon(jdk JDK, cacheDir string) (bool, error) {
 	return stopped, nil
 }
 
-// StdioWorker runs JaWorker over stdin/stdout pipes for direct in-process testing
+// StdioWorker runs MokaWorker over stdin/stdout pipes for direct in-process testing
 // and environments where Unix domain sockets are restricted.
 type StdioWorker struct {
 	cmd    *exec.Cmd

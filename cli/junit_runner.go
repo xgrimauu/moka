@@ -5,7 +5,7 @@ const junitRunnerCacheScope = "scope:junit-runner-v1"
 func junitRunnerSources() []sourceFile {
 	return []sourceFile{
 		{
-			RelPath: "__JaJUnitRunner.java",
+			RelPath: "__MokaJUnitRunner.java",
 			Bytes:   []byte(junitRunnerJavaSource),
 		},
 	}
@@ -32,7 +32,7 @@ import org.junit.platform.launcher.TestPlan;
 import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 
-public final class __JaJUnitRunner {
+public final class __MokaJUnitRunner {
 
     public static void main(String[] args) {
         boolean asJson = false;
@@ -82,7 +82,7 @@ public final class __JaJUnitRunner {
         Launcher launcher = LauncherFactory.create();
 
         final ConcurrentHashMap<String, Long> startTimes = new ConcurrentHashMap<String, Long>();
-        final List<__JaResult> results = new ArrayList<__JaResult>();
+        final List<__MokaResult> results = new ArrayList<__MokaResult>();
         final int[] counts = new int[3]; // 0=passed, 1=failed, 2=skipped
         final long[] totalNanos = new long[1];
         final TestPlan[] currentPlan = new TestPlan[1];
@@ -107,7 +107,7 @@ public final class __JaJUnitRunner {
                 String[] target = resolveTarget(currentPlan[0], testIdentifier);
                 synchronized (counts) {
                     counts[2]++;
-                    results.add(new __JaResult(target[0], target[1], "skip", 0L, reason, null, null));
+                    results.add(new __MokaResult(target[0], target[1], "skip", 0L, reason, null, null));
                     if (!jsonMode) {
                         String suffix = (reason == null || reason.isEmpty()) ? "" : " (" + reason + ")";
                         output.println("SKIP " + target[0] + "#" + target[1] + suffix);
@@ -145,19 +145,19 @@ public final class __JaJUnitRunner {
                     totalNanos[0] += elapsed;
                     if (status == TestExecutionResult.Status.SUCCESSFUL) {
                         counts[0]++;
-                        results.add(new __JaResult(target[0], target[1], "pass", elapsed, null, null, null));
+                        results.add(new __MokaResult(target[0], target[1], "pass", elapsed, null, null, null));
                         if (!jsonMode) {
                             output.println("PASS " + target[0] + "#" + target[1] + " (" + formatMs(elapsed) + ")");
                         }
                     } else if (status == TestExecutionResult.Status.ABORTED) {
                         counts[2]++;
-                        results.add(new __JaResult(target[0], target[1], "skip", elapsed, errorText, null, null));
+                        results.add(new __MokaResult(target[0], target[1], "skip", elapsed, errorText, null, null));
                         if (!jsonMode) {
                             output.println("SKIP " + target[0] + "#" + target[1] + " (" + errorText + ")");
                         }
                     } else {
                         counts[1]++;
-                        results.add(new __JaResult(target[0], target[1], "fail", elapsed, errorText, location, stack));
+                        results.add(new __MokaResult(target[0], target[1], "fail", elapsed, errorText, location, stack));
                         if (!jsonMode) {
                             printFailure(output, target[0], target[1], elapsed, errorText, stack, caught);
                         }
@@ -174,7 +174,7 @@ public final class __JaJUnitRunner {
         int skipped = counts[2];
 
         if (!activeFilter.isEmpty() && !allowEmptyFilter && passed == 0 && failed == 0 && skipped == 0) {
-            System.err.println("ja test: no tests matched filter \"" + activeFilter + "\"");
+            System.err.println("moka test: no tests matched filter \"" + activeFilter + "\"");
             System.exit(1);
             return;
         }

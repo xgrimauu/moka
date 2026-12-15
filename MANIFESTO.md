@@ -1,18 +1,18 @@
-# The Ja manifesto
+# The Moka manifesto
 
 Java is a fast, capable language hidden under twenty years of build-tool and framework cargo cult.
 
 Modern OpenJDK starts in under 100 milliseconds, runs virtual threads in `java.base`, compiles hot code cleanly, and ships records, sealed interfaces, pattern matching, `HttpServer`, `HttpClient`, and `java.lang.classfile` in the standard library. Nothing in the JVM requires five empty folders before your first source file, imperative Groovy build scripts, half-gigabyte build daemons, or reflection containers that scan every JAR on the classpath at startup.
 
-`ja` starts from what OpenJDK actually is today instead of preserving habits from Java 1.4.
+`moka` starts from what OpenJDK actually is today instead of preserving habits from Java 1.4.
 
 ## Principles
 
 ### 1. Flat projects, static manifests
 
-Put production sources in `src/main`, test sources in `src/test`, and resources in `src/main/resources` and `src/test/resources`. Declare your organization once in `ja.toml` instead of repeating `src/main/java/com/company/team/service/` across every directory.
+Put production sources in `src/main`, test sources in `src/test`, and resources in `src/main/resources` and `src/test/resources`. Declare your organization once in `moka.toml` instead of repeating `src/main/java/com/company/team/service/` across every directory.
 
-One static `ja.toml` file and one hash-pinned `ja.lock` file replace scripted builds. Build behavior should be obvious from reading twenty lines of TOML, not debugged inside a Turing-complete plugin graph.
+One static `moka.toml` file and one hash-pinned `moka.lock` file replace scripted builds. Build behavior should be obvious from reading twenty lines of TOML, not debugged inside a Turing-complete plugin graph.
 
 ### 2. Explicit code over hidden magic
 
@@ -24,7 +24,7 @@ Skip single-implementation interfaces, `Abstract*` base classes, `@Order` lists,
 
 Runtime reflection slows startup, hides dependencies from the compiler, and complicates native builds. Plain code and compile-time code generation are better defaults.
 
-Still, real teams depend on existing Maven Central libraries. `ja` resolves Maven Central dependencies and standard JSR-269 annotation processors while auditing `java.lang.reflect` across every dependency in `ja.lock` and `ja deps`. Reflection stays possible when you need it and visible when you pay for it. Compiler-patching hacks like Lombok stay unsupported because standard Java records already solve the problem cleanly.
+Still, real teams depend on existing Maven Central libraries. `moka` resolves Maven Central dependencies and standard JSR-269 annotation processors while auditing `java.lang.reflect` across every dependency in `moka.lock` and `moka deps`. Reflection stays possible when you need it and visible when you pay for it. Compiler-patching hacks like Lombok stay unsupported because standard Java records already solve the problem cleanly.
 
 ### 4. Sub-second feedback changes how you work
 
@@ -38,18 +38,18 @@ Waiting two to five seconds on every edit or test run breaks focus for humans an
 
 Most backend services need routing, JSON, database queries, configuration, and tests. None of those require a 40-megabyte reflection container.
 
-The `ja` ecosystem favors small, zero-dependency Java 25 source libraries distributed as pinned Git repositories:
+The `moka` ecosystem favors small, zero-dependency Java 25 source libraries distributed as pinned Git repositories:
 
-- [ja-arch](https://github.com/xgrimauu/ja-arch) enforces hexagonal and method-return architecture rules in one Java 25 file using `java.lang.classfile`.
-- [ja-web](https://github.com/xgrimauu/ja-web) separates server and middleware configuration from domain route declarations on `jdk.httpserver` and virtual threads, serving over 150,000 loopback requests per second with zero external JARs.
+- [moka-arch](https://github.com/xgrimauu/moka-arch) enforces hexagonal and method-return architecture rules in one Java 25 file using `java.lang.classfile`.
+- [moka-web](https://github.com/xgrimauu/moka-web) separates server and middleware configuration from domain route declarations on `jdk.httpserver` and virtual threads, serving over 150,000 loopback requests per second with zero external JARs.
 
 ### 6. Boring code serves humans and agents equally
 
-Code that reads top to bottom with explicit types and explicit wiring is easier for a new teammate to debug at 3 AM and easier for a coding agent to edit safely without guessing hidden framework behavior. Every `ja` command emits compact output and `--json` for scripts and agents.
+Code that reads top to bottom with explicit types and explicit wiring is easier for a new teammate to debug at 3 AM and easier for a coding agent to edit safely without guessing hidden framework behavior. Every `moka` command emits compact output and `--json` for scripts and agents.
 
 ## Why this matters in practice
 
-Moving a real 469-file production MongoDB service off Gradle and Spring Boot 4 onto `ja` and plain Java 25 produced these local numbers on an Apple Silicon MacBook Pro with Temurin JDK 25:
+Moving a real 469-file production MongoDB service off Gradle and Spring Boot 4 onto `moka` and plain Java 25 produced these local numbers on an Apple Silicon MacBook Pro with Temurin JDK 25:
 
 - Cold JAR startup to first HTTP 200 dropped from 2,569 milliseconds to 391 milliseconds, 6.57x faster.
 - Single-file edit to first HTTP 200 dropped from 2,495 milliseconds to 537 milliseconds, 4.65x faster.
@@ -60,6 +60,6 @@ Moving a real 469-file production MongoDB service off Gradle and Spring Boot 4 o
 
 The service did not switch languages or rewrite the JVM. It only stopped paying for layers it did not need.
 
-## What `ja` refuses to become
+## What `moka` refuses to become
 
-`ja` will not become a programmable task runner, a Gradle plugin host, or a general framework container. Every addition to the toolchain or its companion libraries must earn its weight in daily speed, clarity, or reliability. When in doubt, delete the layer and write plain Java.
+`moka` will not become a programmable task runner, a Gradle plugin host, or a general framework container. Every addition to the toolchain or its companion libraries must earn its weight in daily speed, clarity, or reliability. When in doubt, delete the layer and write plain Java.

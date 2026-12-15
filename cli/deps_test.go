@@ -104,7 +104,7 @@ func TestFlatSrcMainLayoutAndInit(t *testing.T) {
 
 	code, out, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "flatapp")
 	if code != 0 || !strings.Contains(out, "initialized flatapp") {
-		t.Fatalf("ja init failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka init failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// Add nested package directly under src/main (no src/main/java/com/xavi bloat)
@@ -125,12 +125,12 @@ public class Main {
 
 	code, out, errOut = execCLI(t, cacheDir, "", "run")
 	if code != 0 || strings.TrimSpace(out) != "flat-ok" {
-		t.Fatalf("flat ja run failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("flat moka run failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	code, _, errOut = execCLI(t, cacheDir, "", "build")
 	if code != 0 {
-		t.Fatalf("flat ja build failed: %s", errOut)
+		t.Fatalf("flat moka build failed: %s", errOut)
 	}
 	jarPath := filepath.Join(projectDir, "flatapp.jar")
 	jdk, err := detectJDK(cacheDir)
@@ -146,17 +146,17 @@ public class Main {
 func TestLocalSourceDependencyFatJarAndCycleDetection(t *testing.T) {
 	cacheDir := t.TempDir()
 	root := t.TempDir()
-	libDir := filepath.Join(root, "ja-json")
+	libDir := filepath.Join(root, "moka-json")
 	appDir := filepath.Join(root, "app")
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// Library in flat src/main/ with org in ja.json.
-	if err := saveManifest(libDir, &Manifest{Org: "com.xavi", Name: "ja-json", Java: 21}); err != nil {
+	// Library in flat src/main/ with org in moka.toml.
+	if err := saveManifest(libDir, &Manifest{Org: "com.xavi", Name: "moka-json", Java: 21}); err != nil {
 		t.Fatal(err)
 	}
-	writeJavaFile(t, libDir, "src/main/Json.java", `package com.xavi.jajson;
+	writeJavaFile(t, libDir, "src/main/Json.java", `package com.xavi.mokajson;
 public final class Json {
     public static String obj(String k, String v) {
         return "{\"" + k + "\":\"" + v + "\"}";
@@ -168,11 +168,11 @@ public final class Json {
 	if code, _, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "app"); code != 0 {
 		t.Fatalf("init app: %s", errOut)
 	}
-	if code, out, errOut := execCLI(t, cacheDir, "", "add", "../ja-json"); code != 0 {
-		t.Fatalf("add ../ja-json: code=%d out=%q err=%q", code, out, errOut)
+	if code, out, errOut := execCLI(t, cacheDir, "", "add", "../moka-json"); code != 0 {
+		t.Fatalf("add ../moka-json: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	writeJavaFile(t, appDir, "src/main/Main.java", `import com.xavi.jajson.Json;
+	writeJavaFile(t, appDir, "src/main/Main.java", `import com.xavi.mokajson.Json;
 public class Main {
     public static void main(String[] args) {
         System.out.println(Json.obj("author", "John Doe"));
@@ -186,7 +186,7 @@ public class Main {
 	}
 
 	// Edit local library -> app must detect new library hash and pick up change.
-	writeJavaFile(t, libDir, "src/main/Json.java", `package com.xavi.jajson;
+	writeJavaFile(t, libDir, "src/main/Json.java", `package com.xavi.mokajson;
 public final class Json {
     public static String obj(String k, String v) {
         return "{\"" + k + "\": \"" + v + "\"}";
@@ -221,7 +221,7 @@ public final class Json {
 	// Cycle detection: lib points back at app.
 	if err := saveManifest(libDir, &Manifest{
 		Org:          "com.xavi",
-		Name:         "ja-json",
+		Name:         "moka-json",
 		Java:         21,
 		Dependencies: map[string]string{"app": "../app"},
 	}); err != nil {
@@ -240,8 +240,8 @@ func initGitRepo(t *testing.T, dir string) {
 	}
 	for _, args := range [][]string{
 		{"init", "-q"},
-		{"config", "user.email", "test@ja.local"},
-		{"config", "user.name", "ja test"},
+		{"config", "user.email", "test@moka.local"},
+		{"config", "user.name", "moka test"},
 	} {
 		if out, err := runGit(dir, args...); err != nil {
 			t.Fatalf("git %v: %v: %s", args, err, out)
@@ -478,7 +478,7 @@ public class ApiLib {
 	}))
 	defer server.Close()
 
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 
 	appDir := filepath.Join(t.TempDir(), "mvnapp")
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
@@ -491,19 +491,19 @@ public class ApiLib {
 	}
 	code, out, errOut := execCLI(t, cacheDir, "", "add", "com.test:api:2.0.0")
 	if code != 0 {
-		t.Fatalf("ja add maven failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka add maven failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 	if !strings.Contains(out, "2 resolved dependencies") || !strings.Contains(out, "1 using java.lang.reflect") {
 		t.Fatalf("unexpected add summary: %q", out)
 	}
 
-	// Verify ja deps reports reflection accurately per artifact.
+	// Verify moka deps reports reflection accurately per artifact.
 	code, depsOut, errOut := execCLI(t, cacheDir, "", "deps")
 	if code != 0 {
-		t.Fatalf("ja deps failed: %s", errOut)
+		t.Fatalf("moka deps failed: %s", errOut)
 	}
 	if !strings.Contains(depsOut, "com.test:core:1.2.0") || !strings.Contains(depsOut, "reflection=yes") || !strings.Contains(depsOut, "reflection=no") {
-		t.Fatalf("unexpected ja deps output:\n%s", depsOut)
+		t.Fatalf("unexpected moka deps output:\n%s", depsOut)
 	}
 
 	writeJavaFile(t, appDir, "src/main/Main.java", `import com.test.api.ApiLib;
@@ -522,20 +522,20 @@ public class Main {
 }
 `)
 
-	// Zero HTTP requests must be made now that ja.lock and cache are populated!
+	// Zero HTTP requests must be made now that moka.lock and cache are populated!
 	requests.Store(0)
 	code, out, errOut = execCLI(t, cacheDir, "", "run")
 	if code != 0 || !strings.HasPrefix(strings.TrimSpace(out), "api+CORE|") {
-		t.Fatalf("ja run with maven dep failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka run with maven dep failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 	if got := requests.Load(); got != 0 {
-		t.Fatalf("expected 0 HTTP requests with warm ja.lock, got %d", got)
+		t.Fatalf("expected 0 HTTP requests with warm moka.lock, got %d", got)
 	}
 
 	// Build fat JAR: must merge META-INF/services/com.test.Spi and strip FAKE.SF/FAKE.RSA.
 	code, _, errOut = execCLI(t, cacheDir, "", "build")
 	if code != 0 {
-		t.Fatalf("ja build fat jar failed: %s", errOut)
+		t.Fatalf("moka build fat jar failed: %s", errOut)
 	}
 	fatJar := filepath.Join(appDir, "mvnapp.jar")
 	jarOut, err := exec.Command(jdk.Java, "-jar", fatJar).CombinedOutput()
@@ -568,18 +568,18 @@ public class Main {
 		t.Fatalf("expected sha256 mismatch on corrupted jar re-download, code=%d err=%q", code, errOut)
 	}
 
-	// Verify ja.lock is TOML format with [[maven]] entries and ja deps --json works.
-	lockRaw, err := os.ReadFile(filepath.Join(appDir, "ja.lock"))
+	// Verify moka.lock is TOML format with [[maven]] entries and moka deps --json works.
+	lockRaw, err := os.ReadFile(filepath.Join(appDir, "moka.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(lockRaw), "[[maven]]") || !strings.Contains(string(lockRaw), "uses_reflection = true") {
-		t.Fatalf("expected TOML ja.lock format, got:\n%s", lockRaw)
+		t.Fatalf("expected TOML moka.lock format, got:\n%s", lockRaw)
 	}
 	corruptCore.Store(false)
 	code, jsonDeps, errOut := execCLI(t, cacheDir, "", "deps", "--json")
 	if code != 0 || !strings.Contains(jsonDeps, `"uses_reflection": true`) {
-		t.Fatalf("expected ja deps --json output, code=%d out=%q err=%q", code, jsonDeps, errOut)
+		t.Fatalf("expected moka deps --json output, code=%d out=%q err=%q", code, jsonDeps, errOut)
 	}
 }
 
@@ -594,7 +594,7 @@ java = 21
 # allow * imports
 wildcard-import = "off"
 `
-	manifestPath := filepath.Join(dir, "ja.toml")
+	manifestPath := filepath.Join(dir, "moka.toml")
 	if err := os.WriteFile(manifestPath, []byte(initial), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ wildcard-import = "off"
 	}
 	text := string(updated)
 	if !strings.Contains(text, "# Project header comment") || !strings.Contains(text, "# allow * imports") {
-		t.Fatalf("expected comments preserved in ja.toml, got:\n%s", text)
+		t.Fatalf("expected comments preserved in moka.toml, got:\n%s", text)
 	}
 	if !strings.Contains(text, `"com.google.code.gson:gson" = "2.12.0"`) || strings.Contains(text, "2.11.0") {
 		t.Fatalf("expected updated maven entry, got:\n%s", text)
@@ -625,16 +625,16 @@ wildcard-import = "off"
 
 	// Unknown top-level key must be rejected cleanly.
 	typoDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(typoDir, "ja.toml"), []byte("jav = 21\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(typoDir, "moka.toml"), []byte("jav = 21\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := loadManifest(typoDir); err == nil {
-		t.Fatal("expected error for unknown key jav in ja.toml")
+		t.Fatal("expected error for unknown key jav in moka.toml")
 	}
 
 	// Invalid lint level must be rejected cleanly.
 	badLintDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(badLintDir, "ja.toml"), []byte("[lint]\nrawtypes = \"bogus\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(badLintDir, "moka.toml"), []byte("[lint]\nrawtypes = \"bogus\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := loadManifest(badLintDir); err == nil || !strings.Contains(err.Error(), "invalid lint level") {
@@ -749,7 +749,7 @@ public final class GreetingProcessor extends AbstractProcessor {
 		_, _ = writer.Write(data)
 	}))
 	defer server.Close()
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 
 	appDir := filepath.Join(t.TempDir(), "aptapp")
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
@@ -763,7 +763,7 @@ public final class GreetingProcessor extends AbstractProcessor {
 
 	// Lombok must be rejected explicitly.
 	code, _, errOut := execCLI(t, cacheDir, "", "add", "--processor", "org.projectlombok:lombok:1.18.36")
-	if code == 0 || !strings.Contains(errOut, "unsupported in ja") {
+	if code == 0 || !strings.Contains(errOut, "unsupported in moka") {
 		t.Fatalf("expected lombok rejection, code=%d err=%q", code, errOut)
 	}
 
@@ -774,12 +774,12 @@ public final class GreetingProcessor extends AbstractProcessor {
 		t.Fatalf("add processor: %s", errOut)
 	}
 
-	lockRaw, err := os.ReadFile(filepath.Join(appDir, "ja.lock"))
+	lockRaw, err := os.ReadFile(filepath.Join(appDir, "moka.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(lockRaw), "[[processors]]") {
-		t.Fatalf("expected [[processors]] in ja.lock, got:\n%s", lockRaw)
+		t.Fatalf("expected [[processors]] in moka.lock, got:\n%s", lockRaw)
 	}
 
 	writeJavaFile(t, appDir, "src/main/Main.java", `import com.test.apt.GenGreeting;
@@ -792,28 +792,28 @@ public class Main {
 }
 `)
 
-	// ja run invokes GreetingProcessor and prints generated text.
+	// moka run invokes GreetingProcessor and prints generated text.
 	code, out, errOut := execCLI(t, cacheDir, "", "run")
 	if code != 0 || strings.TrimSpace(out) != "hello-from-apt" {
-		t.Fatalf("ja run with processor failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka run with processor failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// ja lint passes cleanly against generated class.
+	// moka lint passes cleanly against generated class.
 	code, out, errOut = execCLI(t, cacheDir, "", "lint")
 	if code != 0 || out != "" {
-		t.Fatalf("ja lint with processor failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka lint with processor failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// ja deps reports processor kind.
+	// moka deps reports processor kind.
 	code, depsOut, errOut := execCLI(t, cacheDir, "", "deps")
 	if code != 0 || !strings.Contains(depsOut, "processor") || !strings.Contains(depsOut, "greeting-processor") {
-		t.Fatalf("unexpected ja deps output: code=%d out=%q err=%q", code, depsOut, errOut)
+		t.Fatalf("unexpected moka deps output: code=%d out=%q err=%q", code, depsOut, errOut)
 	}
 
-	// ja build produces fat JAR with GeneratedGreeting.class and WITHOUT GreetingProcessor.class.
+	// moka build produces fat JAR with GeneratedGreeting.class and WITHOUT GreetingProcessor.class.
 	code, _, errOut = execCLI(t, cacheDir, "", "build")
 	if code != 0 {
-		t.Fatalf("ja build failed: %s", errOut)
+		t.Fatalf("moka build failed: %s", errOut)
 	}
 	fatJar := filepath.Join(appDir, "aptapp.jar")
 	jarOut, err := exec.Command(jdk.Java, "-jar", fatJar).CombinedOutput()
@@ -925,14 +925,14 @@ public class LibB { public static String id() { return "B"; } }
 		_, _ = writer.Write(data)
 	}))
 	defer server.Close()
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 
 	root := t.TempDir()
 	depDir := filepath.Join(root, "shared")
 	appDir := filepath.Join(root, "svc")
 
 	// Local dependency with its own src/main/resources file.
-	writeJavaFile(t, depDir, "ja.toml", "name = \"shared\"\njava = 21\n")
+	writeJavaFile(t, depDir, "moka.toml", "name = \"shared\"\njava = 21\n")
 	writeJavaFile(t, depDir, "src/main/shared/Shared.java", `package shared;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -947,7 +947,7 @@ public class Shared {
 	writeJavaFile(t, depDir, "src/main/resources/shared.txt", "from-dep-res\n")
 
 	// Main Spring-like service with src/main/resources, src/test/resources, and template .java inside resources.
-	writeJavaFile(t, appDir, "ja.toml", `org = "com.demo"
+	writeJavaFile(t, appDir, "moka.toml", `org = "com.demo"
 name = "svc"
 java = 21
 main = "app.Main"
@@ -1007,13 +1007,13 @@ class MainTest {
 `)
 	writeJavaFile(t, appDir, "src/test/resources/application.properties", "env=test\n")
 
-	// ja run reads src/main/resources, dep resources, POM-only starter transitive libs, and -parameters name.
+	// moka run reads src/main/resources, dep resources, POM-only starter transitive libs, and -parameters name.
 	code, out, errOut := execCLI(t, cacheDir, "", "run", "--timing", appDir)
 	if code != 0 {
-		t.Fatalf("ja run failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka run failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 	if strings.TrimSpace(out) != "env=prod|base-only|from-dep-res|AB|param=userId|dir=true" {
-		t.Fatalf("unexpected ja run output: %q", out)
+		t.Fatalf("unexpected moka run output: %q", out)
 	}
 
 	// Editing src/main/resources keeps compiled classes cached and serves updated content.
@@ -1026,17 +1026,17 @@ class MainTest {
 		t.Fatalf("expected updated resource content, got %q", out)
 	}
 
-	// ja test uses src/test/resources override over src/main/resources.
+	// moka test uses src/test/resources override over src/main/resources.
 	code, out, errOut = execCLI(t, cacheDir, "", "test", appDir)
 	if code != 0 || !strings.Contains(out, "1 passed, 0 failed") {
-		t.Fatalf("ja test failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka test failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// ja build embeds resources and merges Spring metadata + Multi-Release header.
+	// moka build embeds resources and merges Spring metadata + Multi-Release header.
 	fatJar := filepath.Join(appDir, "svc.jar")
 	code, _, errOut = execCLI(t, cacheDir, "", "build", "-o", fatJar, appDir)
 	if code != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", code, errOut)
+		t.Fatalf("moka build failed: code=%d err=%q", code, errOut)
 	}
 	jarOut, err := exec.Command(jdk.Java, "-jar", fatJar).CombinedOutput()
 	if err != nil {
@@ -1102,7 +1102,7 @@ class MainTest {
 	outDir := filepath.Join(appDir, "dist-classes")
 	code, _, errOut = execCLI(t, cacheDir, "", "build", "-o", outDir, appDir)
 	if code != 0 {
-		t.Fatalf("ja build dir failed: code=%d err=%q", code, errOut)
+		t.Fatalf("moka build dir failed: code=%d err=%q", code, errOut)
 	}
 	if raw, err := os.ReadFile(filepath.Join(outDir, "application.properties")); err != nil || strings.TrimSpace(string(raw)) != "env=staging" {
 		t.Fatalf("expected application.properties in build dir, err=%v raw=%q", err, string(raw))
@@ -1137,7 +1137,7 @@ public class Lib { public static String msg() { return "retried-ok"; } }
 
 	var jarRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("User-Agent") != "ja/"+jaVersion {
+		if request.Header.Get("User-Agent") != "moka/"+mokaVersion {
 			writer.Header().Set("Retry-After", "1601")
 			writer.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -1158,10 +1158,10 @@ public class Lib { public static String msg() { return "retried-ok"; } }
 		}
 	}))
 	defer server.Close()
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 
 	projectDir := t.TempDir()
-	writeJavaFile(t, projectDir, "ja.toml", "name = \"retryapp\"\njava = 21\n\n[maven]\n\"com.retry:demo\" = \"1.0.0\"\n")
+	writeJavaFile(t, projectDir, "moka.toml", "name = \"retryapp\"\njava = 21\n\n[maven]\n\"com.retry:demo\" = \"1.0.0\"\n")
 	writeJavaFile(t, projectDir, "src/main/Main.java", `import com.retry.Lib;
 public class Main {
     public static void main(String[] args) {
@@ -1170,19 +1170,19 @@ public class Main {
 }
 `)
 
-	// First sync retries HTTP 429 once and succeeds with User-Agent: ja/<version>.
+	// First sync retries HTTP 429 once and succeeds with User-Agent: moka/<version>.
 	code, _, errOut := execCLI(t, cacheDir, "", "sync", projectDir)
 	if code != 0 {
-		t.Fatalf("first ja sync failed: code=%d err=%q", code, errOut)
+		t.Fatalf("first moka sync failed: code=%d err=%q", code, errOut)
 	}
 	if got := jarRequests.Load(); got != 2 {
 		t.Fatalf("expected 2 JAR requests (1st 429, 2nd 200), got %d", got)
 	}
 
-	// Second ja sync hits the coordinate cache and makes zero JAR HTTP requests.
+	// Second moka sync hits the coordinate cache and makes zero JAR HTTP requests.
 	code, _, errOut = execCLI(t, cacheDir, "", "sync", projectDir)
 	if code != 0 {
-		t.Fatalf("second ja sync failed: code=%d err=%q", code, errOut)
+		t.Fatalf("second moka sync failed: code=%d err=%q", code, errOut)
 	}
 	if got := jarRequests.Load(); got != 2 {
 		t.Fatalf("expected coordinate cache hit on second sync (still 2 requests), got %d", got)
@@ -1194,7 +1194,7 @@ public class Main {
 	}
 	code, out, errOut := execCLI(t, cacheDir, "", "run", projectDir)
 	if code != 0 || strings.TrimSpace(out) != "retried-ok" {
-		t.Fatalf("ja run after locked re-fetch failed: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("moka run after locked re-fetch failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 	if got := jarRequests.Load(); got != 3 {
 		t.Fatalf("expected 3 total JAR requests after locked re-fetch, got %d", got)
@@ -1259,7 +1259,7 @@ func TestMavenExclusionsDoNotBlockUnexcludedPath(t *testing.T) {
 		_, _ = writer.Write(data)
 	}))
 	defer server.Close()
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 
 	resolver := newMavenResolver(cacheDir)
 	locked, err := resolver.resolveAll([]mavenCoord{

@@ -1,0 +1,4 @@
+org = "com.xavi"
+name = "moka-worker"
+java = 17
+main = "worker.MokaWorker"

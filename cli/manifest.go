@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	manifestFileName = "ja.toml"
-	lockFileName     = "ja.lock"
+	manifestFileName = "moka.toml"
+	lockFileName     = "moka.lock"
 	lockVersion      = 2
 )
 
@@ -199,7 +199,7 @@ func saveManifest(projectDir string, manifest *Manifest) error {
 }
 
 // upsertManifestEntry inserts or updates one key = value line under [section]
-// in ja.toml while preserving all existing comments and formatting.
+// in moka.toml while preserving all existing comments and formatting.
 func upsertManifestEntry(projectDir, section, key, value string) error {
 	path := filepath.Join(projectDir, manifestFileName)
 	raw, err := os.ReadFile(path)
@@ -352,7 +352,7 @@ func loadLockfile(projectDir string) (*Lockfile, bool, error) {
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		// Treat legacy JSON lockfile as stale so ja regenerates TOML ja.lock smoothly.
+		// Treat legacy JSON lockfile as stale so moka regenerates TOML moka.lock smoothly.
 		return nil, false, nil
 	}
 	var lockfile Lockfile
@@ -418,7 +418,7 @@ func writeFileAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, ".ja-tmp-*")
+	tmpFile, err := os.CreateTemp(dir, ".moka-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -444,7 +444,7 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 // computeRemoteManifestHash hashes all remote dependency declarations across
-// the root manifest and any transitive local source manifests so ja.lock knows
+// the root manifest and any transitive local source manifests so moka.lock knows
 // when remote resolution must re-run.
 func computeRemoteManifestHash(projectDir string, root *Manifest) (string, bool, error) {
 	if root == nil {
@@ -522,7 +522,7 @@ func computeRemoteManifestHash(projectDir string, root *Manifest) (string, bool,
 	}
 	sort.Strings(entries)
 	hasher := sha256.New()
-	hasher.Write([]byte("ja-lock-v" + strconv.Itoa(lockVersion) + "\n"))
+	hasher.Write([]byte("moka-lock-v" + strconv.Itoa(lockVersion) + "\n"))
 	for _, entry := range entries {
 		hasher.Write([]byte(entry))
 		hasher.Write([]byte{'\n'})

@@ -48,7 +48,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	positionalArgs := flagSet.Args()
 	if len(positionalArgs) > 1 {
-		fmt.Fprintln(stderr, "ja test: expected at most one project directory")
+		fmt.Fprintln(stderr, "moka test: expected at most one project directory")
 		return 2
 	}
 	projectDir := "."
@@ -56,13 +56,13 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		projectDir = positionalArgs[0]
 	}
 	if !isExistingDir(projectDir) {
-		fmt.Fprintf(stderr, "ja test: %s is not a directory\n", projectDir)
+		fmt.Fprintf(stderr, "moka test: %s is not a directory\n", projectDir)
 		return 1
 	}
 
 	testSources, hasTestSources, err := collectTestSources(projectDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
+		fmt.Fprintf(stderr, "moka test: %v\n", err)
 		return 1
 	}
 	if !hasTestSources {
@@ -72,7 +72,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
+		fmt.Fprintf(stderr, "moka test: %v\n", err)
 		return 1
 	}
 
@@ -84,7 +84,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	mainSources, label, hasMain, err := collectMainSourcesIfPresent(projectDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja test: %v\n", err)
+		fmt.Fprintf(stderr, "moka test: %v\n", err)
 		return 1
 	}
 
@@ -125,7 +125,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	plainTests, junitClasses, err := discoverTests(testResult.ClassesDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja test: inspect compiled test classes: %v\n", err)
+		fmt.Fprintf(stderr, "moka test: inspect compiled test classes: %v\n", err)
 		return 1
 	}
 	if len(plainTests) == 0 && len(junitClasses) == 0 {
@@ -157,7 +157,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if matchedPlain == 0 {
 			if !runJUnit {
-				fmt.Fprintf(stderr, "ja test: no tests matched filter %q\n", filter)
+				fmt.Fprintf(stderr, "moka test: no tests matched filter %q\n", filter)
 				return 1
 			}
 			runPlain = false
@@ -193,7 +193,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		code, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
 		runDuration += time.Since(start)
 		if execErr != nil {
-			fmt.Fprintf(stderr, "ja test: %v\n", execErr)
+			fmt.Fprintf(stderr, "moka test: %v\n", execErr)
 			return false
 		}
 		if code != 0 {
@@ -204,7 +204,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	if runJUnit {
 		if !classpathHasClass(baseRunClasspath, "org/junit/platform/launcher/core/LauncherFactory.class") {
-			fmt.Fprintln(stderr, "ja test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
+			fmt.Fprintln(stderr, "moka test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
 			return 1
 		}
 
@@ -223,7 +223,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if mergeJSON {
 			targetStdout = &junitOutBuf
 		}
-		if !runRunner("ja-junit-runner", junitRunnerSources(), junitRunnerInputs, "__JaJUnitRunner", extraArgs, targetStdout) {
+		if !runRunner("moka-junit-runner", junitRunnerSources(), junitRunnerInputs, "__MokaJUnitRunner", extraArgs, targetStdout) {
 			return 1
 		}
 	}
@@ -237,14 +237,14 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if mergeJSON {
 			targetStdout = &plainOutBuf
 		}
-		if !runRunner("ja-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__JaTestRunner", nil, targetStdout) {
+		if !runRunner("moka-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__MokaTestRunner", nil, targetStdout) {
 			return 1
 		}
 	}
 
 	if mergeJSON {
 		if mergeErr := writeMergedTestJSON(stdout, junitOutBuf.Bytes(), plainOutBuf.Bytes()); mergeErr != nil {
-			fmt.Fprintf(stderr, "ja test: merge json output: %v\n", mergeErr)
+			fmt.Fprintf(stderr, "moka test: merge json output: %v\n", mergeErr)
 			return 1
 		}
 	}
@@ -261,7 +261,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		parts = append(parts, fmt.Sprintf("runner %s (%s)", formatDuration(runnerDuration), runnerLabel))
 		parts = append(parts, fmt.Sprintf("run %s", formatDuration(runDuration)))
 		parts = append(parts, fmt.Sprintf("total %s", formatDuration(time.Since(totalStart))))
-		fmt.Fprintf(stderr, "ja: %s\n", strings.Join(parts, ", "))
+		fmt.Fprintf(stderr, "moka: %s\n", strings.Join(parts, ", "))
 	}
 
 	return exitCode
@@ -373,7 +373,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 			calls := packageCalls[testCase.PackageName]
 			methodIndex := len(calls)
 			packageCalls[testCase.PackageName] = append(calls, bridgeCall{idx: methodIndex, tc: testCase})
-			callExpressions[i] = fmt.Sprintf("%s.__JaTestBridge.run%d()", testCase.PackageName, methodIndex)
+			callExpressions[i] = fmt.Sprintf("%s.__MokaTestBridge.run%d()", testCase.PackageName, methodIndex)
 		}
 	}
 
@@ -383,7 +383,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 		var bridgeBuilder strings.Builder
 		bridgeBuilder.WriteString("package ")
 		bridgeBuilder.WriteString(packageName)
-		bridgeBuilder.WriteString(";\n\npublic final class __JaTestBridge {\n    private __JaTestBridge() {}\n")
+		bridgeBuilder.WriteString(";\n\npublic final class __MokaTestBridge {\n    private __MokaTestBridge() {}\n")
 		for _, call := range packageCalls[packageName] {
 			bridgeBuilder.WriteString(fmt.Sprintf("\n    public static void run%d() throws java.lang.Throwable {\n        ", call.idx))
 			if call.tc.IsStatic {
@@ -394,7 +394,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 			bridgeBuilder.WriteString("    }\n")
 		}
 		bridgeBuilder.WriteString("}\n")
-		relPath := strings.ReplaceAll(packageName, ".", "/") + "/__JaTestBridge.java"
+		relPath := strings.ReplaceAll(packageName, ".", "/") + "/__MokaTestBridge.java"
 		files = append(files, sourceFile{
 			RelPath: relPath,
 			Bytes:   []byte(bridgeBuilder.String()),
@@ -402,37 +402,37 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 	}
 
 	var runnerBuilder strings.Builder
-	runnerBuilder.WriteString(`public final class __JaTestRunner {
+	runnerBuilder.WriteString(`public final class __MokaTestRunner {
     @java.lang.FunctionalInterface
-    private interface __JaAction {
+    private interface __MokaAction {
         void run() throws java.lang.Throwable;
     }
 
-    private static final class __JaCase {
+    private static final class __MokaCase {
         final java.lang.String className;
         final java.lang.String methodName;
-        final __JaAction action;
+        final __MokaAction action;
 
-        __JaCase(java.lang.String className, java.lang.String methodName, __JaAction action) {
+        __MokaCase(java.lang.String className, java.lang.String methodName, __MokaAction action) {
             this.className = className;
             this.methodName = methodName;
             this.action = action;
         }
     }
 
-    private static java.util.List<__JaCase> __jaCases() {
-        java.util.List<__JaCase> __jaList = new java.util.ArrayList<__JaCase>();
+    private static java.util.List<__MokaCase> __mokaCases() {
+        java.util.List<__MokaCase> __mokaList = new java.util.ArrayList<__MokaCase>();
 `)
 
 	for i, testCase := range tests {
-		runnerBuilder.WriteString(fmt.Sprintf("        __jaList.add(new __JaCase(%s, %s, () -> %s));\n",
+		runnerBuilder.WriteString(fmt.Sprintf("        __mokaList.add(new __MokaCase(%s, %s, () -> %s));\n",
 			javaStringLiteral(testCase.ClassName),
 			javaStringLiteral(testCase.MethodName),
 			callExpressions[i],
 		))
 	}
 
-	runnerBuilder.WriteString(`        return __jaList;
+	runnerBuilder.WriteString(`        return __mokaList;
     }
 
     public static void main(java.lang.String[] args) {
@@ -446,19 +446,19 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
         }
 
-        java.util.List<__JaCase> cases = __jaCases();
+        java.util.List<__MokaCase> cases = __mokaCases();
         java.io.PrintStream output = java.lang.System.out;
         if (asJson) {
             java.lang.System.setOut(java.lang.System.err);
         }
 
-        java.util.List<__JaResult> results = new java.util.ArrayList<__JaResult>();
+        java.util.List<__MokaResult> results = new java.util.ArrayList<__MokaResult>();
         int passed = 0;
         int failed = 0;
         long totalTestNanos = 0L;
 
         for (int i = 0; i < cases.size(); i++) {
-            __JaCase testCase = cases.get(i);
+            __MokaCase testCase = cases.get(i);
             if (!matchesFilter(testCase.className, testCase.methodName, filter)) {
                 continue;
             }
@@ -474,7 +474,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 
             if (caught == null) {
                 passed++;
-                results.add(new __JaResult(testCase.className, testCase.methodName, "pass", elapsed, null, null, null));
+                results.add(new __MokaResult(testCase.className, testCase.methodName, "pass", elapsed, null, null, null));
                 if (!asJson) {
                     output.println("PASS " + testCase.className + "#" + testCase.methodName + " (" + formatMs(elapsed) + ")");
                 }
@@ -483,7 +483,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
                 java.lang.String errorText = formatError(caught);
                 java.util.List<java.lang.String> stack = filterStack(caught, false);
                 java.lang.String location = findLocation(caught, testCase.className, false);
-                results.add(new __JaResult(testCase.className, testCase.methodName, "fail", elapsed, errorText, location, stack));
+                results.add(new __MokaResult(testCase.className, testCase.methodName, "fail", elapsed, errorText, location, stack));
                 if (!asJson) {
                     printFailure(output, testCase.className, testCase.methodName, elapsed, errorText, stack, caught);
                 }
@@ -507,7 +507,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 	runnerBuilder.WriteString("}\n")
 
 	files = append(files, sourceFile{
-		RelPath: "__JaTestRunner.java",
+		RelPath: "__MokaTestRunner.java",
 		Bytes:   []byte(runnerBuilder.String()),
 	})
 	sort.Slice(files, func(i, j int) bool {
@@ -517,7 +517,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 }
 
 const testRunnerReportJava = `
-    private static final class __JaResult {
+    private static final class __MokaResult {
         final java.lang.String className;
         final java.lang.String methodName;
         final java.lang.String status;
@@ -526,7 +526,7 @@ const testRunnerReportJava = `
         final java.lang.String location;
         final java.util.List<java.lang.String> stack;
 
-        __JaResult(
+        __MokaResult(
                 java.lang.String className,
                 java.lang.String methodName,
                 java.lang.String status,
@@ -569,7 +569,7 @@ const testRunnerReportJava = `
             int failed,
             int skipped,
             long totalNanos,
-            java.util.List<__JaResult> results) {
+            java.util.List<__MokaResult> results) {
         if (asJson) {
             output.println(formatJson(passed, failed, skipped, totalNanos, results));
         } else {
@@ -593,8 +593,8 @@ const testRunnerReportJava = `
 
     private static boolean isRunnerFrame(java.lang.String className, boolean junitMode) {
         if (junitMode) {
-            return "__JaJUnitRunner".equals(className)
-                    || className.startsWith("__JaJUnitRunner$")
+            return "__MokaJUnitRunner".equals(className)
+                    || className.startsWith("__MokaJUnitRunner$")
                     || className.startsWith("org.junit.platform.")
                     || className.startsWith("org.junit.jupiter.engine.")
                     || className.startsWith("org.junit.jupiter.api.Assertion")
@@ -602,10 +602,10 @@ const testRunnerReportJava = `
                     || className.startsWith("jdk.internal.reflect.")
                     || className.startsWith("java.lang.reflect.");
         }
-        return "__JaTestRunner".equals(className)
-                || className.startsWith("__JaTestRunner$")
-                || "__JaTestBridge".equals(className)
-                || className.endsWith(".__JaTestBridge");
+        return "__MokaTestRunner".equals(className)
+                || className.startsWith("__MokaTestRunner$")
+                || "__MokaTestBridge".equals(className)
+                || className.endsWith(".__MokaTestBridge");
     }
 
     private static java.util.List<java.lang.String> filterStack(java.lang.Throwable throwable, boolean junitMode) {
@@ -662,7 +662,7 @@ const testRunnerReportJava = `
         return value < 10L ? "0" + value : java.lang.Long.toString(value);
     }
 
-    private static java.lang.String formatJson(int passed, int failed, int skipped, long totalNanos, java.util.List<__JaResult> results) {
+    private static java.lang.String formatJson(int passed, int failed, int skipped, long totalNanos, java.util.List<__MokaResult> results) {
         java.lang.StringBuilder builder = new java.lang.StringBuilder();
         builder.append("{\n");
         builder.append("  \"passed\": ").append(passed).append(",\n");
@@ -673,7 +673,7 @@ const testRunnerReportJava = `
         builder.append("  \"duration_ms\": ").append(formatDecimal2(totalNanos)).append(",\n");
         builder.append("  \"tests\": [");
         for (int i = 0; i < results.size(); i++) {
-            __JaResult result = results.get(i);
+            __MokaResult result = results.get(i);
             if (i > 0) {
                 builder.append(",");
             }

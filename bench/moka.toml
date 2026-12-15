@@ -1,4 +1,4 @@
 org = "com.xavi"
-name = "ja-bench"
+name = "moka-bench"
 java = 21
 main = "bench.Bench"

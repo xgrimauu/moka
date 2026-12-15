@@ -144,7 +144,7 @@ public class Main {
 		t.Fatalf("expected --strict to exit 1 on warn rules, got %d", exitCode)
 	}
 
-	// Setting rawtypes and unchecked to "off" in ja.toml suppresses them completely.
+	// Setting rawtypes and unchecked to "off" in moka.toml suppresses them completely.
 	if err := saveManifest(projectDir, &Manifest{
 		Org:  "com.xavi",
 		Name: "lintproj",
@@ -237,7 +237,7 @@ public class Main {
 		t.Fatalf("Javadoc @link Duration should not be flagged unused, got:\n%s", stdout)
 	}
 
-	// Disabling unused-import in ja.toml suppresses it cleanly.
+	// Disabling unused-import in moka.toml suppresses it cleanly.
 	if err := saveManifest(projectDir, &Manifest{
 		Org:  "com.xavi",
 		Name: "impproj",
@@ -291,7 +291,7 @@ public class Main {
 		t.Fatalf("comments or strings should not trigger wildcard-import, got:\n%s", stdout)
 	}
 
-	// Allowing wildcard imports in ja.toml via wildcard-import = "off" passes cleanly.
+	// Allowing wildcard imports in moka.toml via wildcard-import = "off" passes cleanly.
 	if err := saveManifest(projectDir, &Manifest{
 		Org:  "com.xavi",
 		Name: "wildproj",

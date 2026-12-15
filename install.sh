@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-REPO="${JA_REPO:-xgrimauu/ja}"
-INSTALL_DIR="${JA_INSTALL_DIR:-${HOME}/.local/bin}"
+REPO="${MOKA_REPO:-xgrimauu/moka}"
+INSTALL_DIR="${MOKA_INSTALL_DIR:-${HOME}/.local/bin}"
 
 require_cmd() {
     if ! command -v "$1" >/dev/null 2>&1; then
-        echo "ja install error: required command '$1' is not installed" >&2
+        echo "moka install error: required command '$1' is not installed" >&2
         exit 1
     fi
 }
@@ -23,7 +23,7 @@ case "$OS_RAW" in
     Darwin) OS="darwin" ;;
     Linux)  OS="linux" ;;
     *)
-        echo "ja install error: unsupported operating system '${OS_RAW}'" >&2
+        echo "moka install error: unsupported operating system '${OS_RAW}'" >&2
         exit 1
         ;;
 esac
@@ -33,13 +33,13 @@ case "$ARCH_RAW" in
     arm64|aarch64) ARCH="arm64" ;;
     x86_64|amd64)  ARCH="amd64" ;;
     *)
-        echo "ja install error: unsupported CPU architecture '${ARCH_RAW}'" >&2
+        echo "moka install error: unsupported CPU architecture '${ARCH_RAW}'" >&2
         exit 1
         ;;
 esac
 
-if [ -n "${JA_VERSION:-}" ]; then
-    TAG="${JA_VERSION}"
+if [ -n "${MOKA_VERSION:-}" ]; then
+    TAG="${MOKA_VERSION}"
 else
     LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
     case "$LATEST_URL" in
@@ -47,8 +47,8 @@ else
             TAG="${LATEST_URL##*/releases/tag/}"
             ;;
         *)
-            echo "ja install error: could not resolve latest release tag for ${REPO}." >&2
-            echo "Make sure a public GitHub release exists, or set JA_VERSION=vX.Y.Z." >&2
+            echo "moka install error: could not resolve latest release tag for ${REPO}." >&2
+            echo "Make sure a public GitHub release exists, or set MOKA_VERSION=vX.Y.Z." >&2
             exit 1
             ;;
     esac
@@ -59,44 +59,44 @@ case "$TAG" in
     *)  VERSION="${TAG}"; TAG="v${TAG}" ;;
 esac
 
-ARCHIVE="ja_${VERSION}_${OS}_${ARCH}.tar.gz"
+ARCHIVE="moka_${VERSION}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
-TMPDIR_JA="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_JA"' EXIT INT TERM
+TMPDIR_MOKA="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_MOKA"' EXIT INT TERM
 
-echo "Downloading ja ${TAG} for ${OS}/${ARCH}..."
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_JA}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMPDIR_JA}/checksums.txt"
+echo "Downloading moka ${TAG} for ${OS}/${ARCH}..."
+curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_MOKA}/${ARCHIVE}"
+curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMPDIR_MOKA}/checksums.txt"
 
-EXPECTED="$(awk -v file="${ARCHIVE}" '{ sub(/^\*/, "", $2); if ($2 == file) print $1 }' "${TMPDIR_JA}/checksums.txt")"
+EXPECTED="$(awk -v file="${ARCHIVE}" '{ sub(/^\*/, "", $2); if ($2 == file) print $1 }' "${TMPDIR_MOKA}/checksums.txt")"
 if [ -z "$EXPECTED" ]; then
-    echo "ja install error: checksum for ${ARCHIVE} not found in checksums.txt" >&2
+    echo "moka install error: checksum for ${ARCHIVE} not found in checksums.txt" >&2
     exit 1
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMPDIR_JA}/${ARCHIVE}" | awk '{ print $1 }')"
+    ACTUAL="$(sha256sum "${TMPDIR_MOKA}/${ARCHIVE}" | awk '{ print $1 }')"
 elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${TMPDIR_JA}/${ARCHIVE}" | awk '{ print $1 }')"
+    ACTUAL="$(shasum -a 256 "${TMPDIR_MOKA}/${ARCHIVE}" | awk '{ print $1 }')"
 else
-    echo "ja install error: neither sha256sum nor shasum is installed" >&2
+    echo "moka install error: neither sha256sum nor shasum is installed" >&2
     exit 1
 fi
 
 if [ "$EXPECTED" != "$ACTUAL" ]; then
-    echo "ja install error: SHA-256 mismatch for ${ARCHIVE}" >&2
+    echo "moka install error: SHA-256 mismatch for ${ARCHIVE}" >&2
     echo "  expected: ${EXPECTED}" >&2
     echo "  actual:   ${ACTUAL}" >&2
     exit 1
 fi
 
-tar -C "${TMPDIR_JA}" -xzf "${TMPDIR_JA}/${ARCHIVE}" ja
+tar -C "${TMPDIR_MOKA}" -xzf "${TMPDIR_MOKA}/${ARCHIVE}" moka
 mkdir -p "${INSTALL_DIR}"
-rm -f "${INSTALL_DIR}/ja"
-install -m 755 "${TMPDIR_JA}/ja" "${INSTALL_DIR}/ja"
+rm -f "${INSTALL_DIR}/moka"
+install -m 755 "${TMPDIR_MOKA}/moka" "${INSTALL_DIR}/moka"
 
-echo "Installed $("${INSTALL_DIR}/ja" version) to ${INSTALL_DIR}/ja"
+echo "Installed $("${INSTALL_DIR}/moka" version) to ${INSTALL_DIR}/moka"
 
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;

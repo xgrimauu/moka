@@ -1,12 +1,12 @@
-/cli/ja
-/.ja/
+/cli/moka
+/.moka/
 bench/gradle-app/build/
 bench/gradle-app/.gradle/
 bench/gradle-gson-app/build/
 bench/gradle-gson-app/.gradle/
 *.class
 *.jar
-!/cli/worker/ja-worker.jar
+!/cli/worker/moka-worker.jar
 .DS_Store
 .idea/
 *.iml

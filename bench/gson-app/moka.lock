@@ -1,5 +1,5 @@
 version = 2
-manifest_hash = "f9e23c7f7d5e39132621d71b78f3386a"
+manifest_hash = "aaf4e21710f10ef62bd6fe5d3776e1b0"
 
 [[maven]]
 coord = "com.google.code.gson:gson:2.11.0"

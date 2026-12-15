@@ -48,7 +48,7 @@ func parseMavenCoord(spec string) (mavenCoord, error) {
 }
 
 func mavenRepoURL() string {
-	return cmp.Or(strings.TrimRight(strings.TrimSpace(os.Getenv("JA_MAVEN_REPO")), "/"), defaultMavenRepo)
+	return cmp.Or(strings.TrimRight(strings.TrimSpace(os.Getenv("MOKA_MAVEN_REPO")), "/"), defaultMavenRepo)
 }
 
 type pomProject struct {
@@ -406,7 +406,7 @@ func mavenHTTPGet(client *http.Client, url string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		request.Header.Set("User-Agent", "ja/"+jaVersion)
+		request.Header.Set("User-Agent", "moka/"+mokaVersion)
 
 		response, err := client.Do(request)
 		if err != nil {

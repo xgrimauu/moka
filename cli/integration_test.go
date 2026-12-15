@@ -98,7 +98,7 @@ func startFakeMavenServer(t *testing.T, files map[string][]byte) *httptest.Serve
 		_, _ = w.Write(data)
 	}))
 	t.Cleanup(server.Close)
-	t.Setenv("JA_MAVEN_REPO", server.URL)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
 	return server
 }
 
@@ -109,7 +109,7 @@ func requireDaemonActive(t *testing.T, jdk JDK, cacheDir string) int {
 	}
 	status := getDaemonStatus(jdk, cacheDir)
 	if !status.Running || status.PID <= 0 {
-		t.Fatalf("expected warm JaWorker daemon running with valid PID, got %+v", status)
+		t.Fatalf("expected warm MokaWorker daemon running with valid PID, got %+v", status)
 	}
 	return status.PID
 }
@@ -141,15 +141,15 @@ func TestIntegrationInitBuildRunExecutableFatJar(t *testing.T) {
 
 	code, stdout, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "demo")
 	if code != 0 || !strings.Contains(stdout, "initialized demo") {
-		t.Fatalf("ja init failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka init failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
-	manifestRaw, err := os.ReadFile(filepath.Join(projectDir, "ja.toml"))
+	manifestRaw, err := os.ReadFile(filepath.Join(projectDir, "moka.toml"))
 	if err != nil {
-		t.Fatalf("read ja.toml: %v", err)
+		t.Fatalf("read moka.toml: %v", err)
 	}
 	if !strings.Contains(string(manifestRaw), `org = "com.example"`) || !strings.Contains(string(manifestRaw), `name = "demo"`) {
-		t.Fatalf("unexpected initialized ja.toml:\n%s", manifestRaw)
+		t.Fatalf("unexpected initialized moka.toml:\n%s", manifestRaw)
 	}
 
 	writeJavaFile(t, projectDir, "src/main/com/example/model/Payload.java", `package com.example.model;
@@ -187,10 +187,10 @@ public class Main {
 `)
 	writeJavaFile(t, projectDir, "src/main/resources/app.properties", "app.title=demo-svc\napp.env=prod\n")
 
-	// Warm run through JaWorker daemon.
+	// Warm run through MokaWorker daemon.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", ".", "arg1", "arg2")
 	if code != 0 || strings.TrimSpace(stdout) != "demo-svc:prod:arg1,arg2" {
-		t.Fatalf("ja run failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker, 3 files)") {
 		t.Fatalf("expected warm worker compile of 3 files, got stderr=%q", stderr)
@@ -201,7 +201,7 @@ public class Main {
 	jar1Path := filepath.Join(projectDir, "app.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "-o", "app.jar")
 	if code != 0 {
-		t.Fatalf("ja build -o app.jar failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka build -o app.jar failed: code=%d err=%q", code, stderr)
 	}
 
 	jarOut := runJavaJar(t, jdk, jar1Path, "arg1", "arg2")
@@ -213,7 +213,7 @@ public class Main {
 	jar2Path := filepath.Join(projectDir, "app2.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "--no-cache", "-o", "app2.jar")
 	if code != 0 {
-		t.Fatalf("second ja build failed: code=%d err=%q", code, stderr)
+		t.Fatalf("second moka build failed: code=%d err=%q", code, stderr)
 	}
 
 	entries1, order1 := readZipEntries(t, jar1Path)
@@ -252,7 +252,7 @@ func TestIntegrationLocalAndGitSourceDepsWithLockfile(t *testing.T) {
 	// 1. Bare Git repo library tagged v1.0.0 using java.lang.reflect.
 	bareRepoDir := filepath.Join(root, "gitreflect.git")
 	expectedCommit := createBareGitDepRepo(t, bareRepoDir, map[string]string{
-		"ja.toml": "name = \"gitreflect\"\njava = 21\n",
+		"moka.toml": "name = \"gitreflect\"\njava = 21\n",
 		"src/main/gitreflect/Reflector.java": `package gitreflect;
 
 import java.lang.reflect.Method;
@@ -268,7 +268,7 @@ public final class Reflector {
 
 	// 2. Local folder library without reflection.
 	localLibDir := filepath.Join(root, "localfmt")
-	writeJavaFile(t, localLibDir, "ja.toml", "name = \"localfmt\"\njava = 21\n")
+	writeJavaFile(t, localLibDir, "moka.toml", "name = \"localfmt\"\njava = 21\n")
 	writeJavaFile(t, localLibDir, "src/main/localfmt/Bracket.java", `package localfmt;
 
 public final class Bracket {
@@ -278,14 +278,14 @@ public final class Bracket {
 }
 `)
 
-	// 3. Consumer app with comments in ja.toml.
+	// 3. Consumer app with comments in moka.toml.
 	appDir := filepath.Join(root, "consumer")
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	chdirTemp(t, appDir)
 
-	writeJavaFile(t, appDir, "ja.toml", `# Top-level project comment
+	writeJavaFile(t, appDir, "moka.toml", `# Top-level project comment
 org = "com.example"
 name = "consumer"
 java = 21
@@ -301,7 +301,7 @@ import localfmt.Bracket;
 
 public class Main {
     public static void main(String[] args) throws Exception {
-        System.out.println(Bracket.wrap(Reflector.upper("ja-deps")));
+        System.out.println(Bracket.wrap(Reflector.upper("moka-deps")));
     }
 }
 `)
@@ -310,15 +310,15 @@ public class Main {
 
 	code, stdout, stderr := execCLI(t, cacheDir, "", "add", "../localfmt")
 	if code != 0 || !strings.Contains(stdout, "added localfmt") {
-		t.Fatalf("ja add ../localfmt failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka add ../localfmt failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	code, stdout, stderr = execCLI(t, cacheDir, "", "add", gitSpec)
 	if code != 0 || !strings.Contains(stdout, "added gitreflect") {
-		t.Fatalf("ja add git repo failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka add git repo failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
-	// Verify ja.toml comments preserved and entries written.
-	tomlBytes, err := os.ReadFile(filepath.Join(appDir, "ja.toml"))
+	// Verify moka.toml comments preserved and entries written.
+	tomlBytes, err := os.ReadFile(filepath.Join(appDir, "moka.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,11 +330,11 @@ public class Main {
 		fmt.Sprintf(`gitreflect = %q`, gitSpec),
 	} {
 		if !strings.Contains(tomlText, want) {
-			t.Fatalf("ja.toml missing %q:\n%s", want, tomlText)
+			t.Fatalf("moka.toml missing %q:\n%s", want, tomlText)
 		}
 	}
 
-	// Verify ja.lock pins exact commit & SHA-256.
+	// Verify moka.lock pins exact commit & SHA-256.
 	lockfile, ok, err := loadLockfile(appDir)
 	if err != nil || !ok {
 		t.Fatalf("loadLockfile failed: ok=%v err=%v", ok, err)
@@ -347,10 +347,10 @@ public class Main {
 		t.Fatalf("unexpected git lock entry: %+v (want commit %s)", gitLock, expectedCommit)
 	}
 
-	// Verify ja deps --json reports kinds and reflection flags accurately.
+	// Verify moka deps --json reports kinds and reflection flags accurately.
 	code, depsJSON, stderr := execCLI(t, cacheDir, "", "deps", "--json")
 	if code != 0 {
-		t.Fatalf("ja deps --json failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka deps --json failed: code=%d err=%q", code, stderr)
 	}
 	var depItems []struct {
 		Kind           string `json:"kind"`
@@ -359,7 +359,7 @@ public class Main {
 		UsesReflection bool   `json:"uses_reflection"`
 	}
 	if err := json.Unmarshal([]byte(depsJSON), &depItems); err != nil {
-		t.Fatalf("unmarshal ja deps --json: %v\n%s", err, depsJSON)
+		t.Fatalf("unmarshal moka deps --json: %v\n%s", err, depsJSON)
 	}
 	if len(depItems) != 2 {
 		t.Fatalf("expected 2 dependencies in JSON, got %+v", depItems)
@@ -381,38 +381,38 @@ public class Main {
 		t.Fatalf("unexpected gitreflect dep metadata: %+v", got)
 	}
 
-	// ja sync succeeds.
+	// moka sync succeeds.
 	code, syncOut, stderr := execCLI(t, cacheDir, "", "sync")
 	if code != 0 || !strings.Contains(syncOut, "synced 2 dependencies (1 using java.lang.reflect)") {
-		t.Fatalf("ja sync failed: code=%d out=%q err=%q", code, syncOut, stderr)
+		t.Fatalf("moka sync failed: code=%d out=%q err=%q", code, syncOut, stderr)
 	}
 
 	// Reload lockfile and verify uses_reflection = true is persisted on [[git]].
-	lockRaw, err := os.ReadFile(filepath.Join(appDir, "ja.lock"))
+	lockRaw, err := os.ReadFile(filepath.Join(appDir, "moka.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(lockRaw), "uses_reflection = true") {
-		t.Fatalf("expected uses_reflection = true in ja.lock:\n%s", lockRaw)
+		t.Fatalf("expected uses_reflection = true in moka.lock:\n%s", lockRaw)
 	}
 
-	// ja run --timing executes cleanly with warm JaWorker.
+	// moka run --timing executes cleanly with warm MokaWorker.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing")
-	if code != 0 || strings.TrimSpace(stdout) != "[JA-DEPS]" {
-		t.Fatalf("ja run --timing failed: code=%d out=%q err=%q", code, stdout, stderr)
+	if code != 0 || strings.TrimSpace(stdout) != "[MOKA-DEPS]" {
+		t.Fatalf("moka run --timing failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "deps ") || !strings.Contains(stderr, "(2)") {
 		t.Fatalf("expected timing line with 2 deps, got %q", stderr)
 	}
 	requireDaemonActive(t, jdk, cacheDir)
 
-	// ja build bundles both libraries into a working fat JAR.
+	// moka build bundles both libraries into a working fat JAR.
 	jarPath := filepath.Join(appDir, "consumer.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "-o", jarPath)
 	if code != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", code, stderr)
 	}
-	if got := runJavaJar(t, jdk, jarPath); got != "[JA-DEPS]" {
+	if got := runJavaJar(t, jdk, jarPath); got != "[MOKA-DEPS]" {
 		t.Fatalf("unexpected fat JAR output: %q", got)
 	}
 }
@@ -613,11 +613,11 @@ public class ImplB implements Spi {
 	chdirTemp(t, appDir)
 
 	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "spidemo"); code != 0 {
-		t.Fatalf("ja init failed: %s", stderr)
+		t.Fatalf("moka init failed: %s", stderr)
 	}
 	code, out, stderr := execCLI(t, cacheDir, "", "add", "com.example:demo-starter:1.0.0")
 	if code != 0 || !strings.Contains(out, "3 resolved dependencies") {
-		t.Fatalf("ja add starter failed: code=%d out=%q err=%q", code, out, stderr)
+		t.Fatalf("moka add starter failed: code=%d out=%q err=%q", code, out, stderr)
 	}
 
 	writeJavaFile(t, appDir, "src/main/Main.java", `import demo.Spi;
@@ -641,7 +641,7 @@ public class Main {
 	fatJar := filepath.Join(appDir, "spidemo.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "--timing", "-o", fatJar)
 	if code != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", code, stderr)
 	}
 	if !strings.Contains(stderr, "(worker") {
 		t.Fatalf("expected warm worker compile, got stderr=%q", stderr)
@@ -752,26 +752,26 @@ public final class ValueProcessor extends AbstractProcessor {
 
 	chdirTemp(t, appDir)
 	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "aptproj"); code != 0 {
-		t.Fatalf("ja init failed: %s", stderr)
+		t.Fatalf("moka init failed: %s", stderr)
 	}
 
 	// Verify Lombok is explicitly rejected.
 	code, _, stderr := execCLI(t, cacheDir, "", "add", "--processor", "org.projectlombok:lombok:1.18.36")
-	if code == 0 || !strings.Contains(stderr, "unsupported in ja") {
+	if code == 0 || !strings.Contains(stderr, "unsupported in moka") {
 		t.Fatalf("expected Lombok rejection, code=%d err=%q", code, stderr)
 	}
-	manifestAfterReject, err := os.ReadFile(filepath.Join(appDir, "ja.toml"))
+	manifestAfterReject, err := os.ReadFile(filepath.Join(appDir, "moka.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(manifestAfterReject), "lombok") {
-		t.Fatalf("rejected Lombok must not be written to ja.toml:\n%s", manifestAfterReject)
+		t.Fatalf("rejected Lombok must not be written to moka.toml:\n%s", manifestAfterReject)
 	}
 
 	// Add JSR-269 processor JAR.
 	code, stdout, stderr := execCLI(t, cacheDir, "", "add", "--processor", "./tools/value-proc.jar")
 	if code != 0 || !strings.Contains(stdout, "added processor value-proc") {
-		t.Fatalf("ja add --processor failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka add --processor failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
 	writeJavaFile(t, appDir, "src/main/app/GenValue.java", `package app;
@@ -805,38 +805,38 @@ class GeneratedValueTest {
 }
 `)
 
-	// Remove starter Main.java created by ja init and point ja.toml main to app.Main while preserving [processors].
+	// Remove starter Main.java created by moka init and point moka.toml main to app.Main while preserving [processors].
 	_ = os.Remove(filepath.Join(appDir, "src", "main", "Main.java"))
-	manifestBytes, err := os.ReadFile(filepath.Join(appDir, "ja.toml"))
+	manifestBytes, err := os.ReadFile(filepath.Join(appDir, "moka.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	updatedManifest := strings.Replace(string(manifestBytes), `main = "Main"`, `main = "app.Main"`, 1)
 	if updatedManifest == string(manifestBytes) {
-		t.Fatalf("expected main = \"Main\" in ja.toml:\n%s", manifestBytes)
+		t.Fatalf("expected main = \"Main\" in moka.toml:\n%s", manifestBytes)
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "ja.toml"), []byte(updatedManifest), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "moka.toml"), []byte(updatedManifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// ja run invokes generated class.
+	// moka run invokes generated class.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing")
 	if code != 0 || strings.TrimSpace(stdout) != "generated-by-jsr269" {
-		t.Fatalf("ja run with processor failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka run with processor failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	requireDaemonActive(t, jdk, cacheDir)
 
-	// ja test compiles against generated class and passes.
+	// moka test compiles against generated class and passes.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "test")
 	if code != 0 || !strings.Contains(stdout, "PASS app.GeneratedValueTest#testGeneratedClassVisibleInTests") {
-		t.Fatalf("ja test with processor failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka test with processor failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
-	// ja build produces executable fat JAR without processor JAR classes.
+	// moka build produces executable fat JAR without processor JAR classes.
 	fatJar := filepath.Join(appDir, "aptproj.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "-o", fatJar)
 	if code != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", code, stderr)
 	}
 	if got := runJavaJar(t, jdk, fatJar); got != "generated-by-jsr269" {
 		t.Fatalf("unexpected fat JAR output: %q", got)
@@ -871,7 +871,7 @@ func TestIntegrationIncrementalEditABICascadeAndCache(t *testing.T) {
 	}
 
 	projDir := t.TempDir()
-	writeJavaFile(t, projDir, "ja.toml", "org = \"com.inc\"\nname = \"incapp\"\njava = 21\nmain = \"com.inc.app.Main\"\n")
+	writeJavaFile(t, projDir, "moka.toml", "org = \"com.inc\"\nname = \"incapp\"\njava = 21\nmain = \"com.inc.app.Main\"\n")
 
 	writeJavaFile(t, projDir, "src/main/com/inc/core/Formatter.java", `package com.inc.core;
 
@@ -910,14 +910,14 @@ import com.inc.util.Beta;
 
 public class Main {
     public static void main(String[] args) {
-        System.out.println(Greeter.greet("ja") + " " + Formatter.format("ok") + ":" + Alpha.tag() + ":" + Beta.tag());
+        System.out.println(Greeter.greet("moka") + " " + Formatter.format("ok") + ":" + Alpha.tag() + ":" + Beta.tag());
     }
 }
 `)
 
-	// Initial full compile through warm JaWorker daemon.
+	// Initial full compile through warm MokaWorker daemon.
 	code, stdout, stderr := execCLI(t, cacheDir, "", "run", "--timing", projDir)
-	if code != 0 || strings.TrimSpace(stdout) != "hi ja [ok]:A:B" {
+	if code != 0 || strings.TrimSpace(stdout) != "hi moka [ok]:A:B" {
 		t.Fatalf("initial run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker, 5 files)") {
@@ -951,7 +951,7 @@ public class Formatter {
 }
 `)
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", projDir)
-	if code != 0 || strings.TrimSpace(stdout) != "hi ja <OK>:A:B" {
+	if code != 0 || strings.TrimSpace(stdout) != "hi moka <OK>:A:B" {
 		t.Fatalf("body-only edit run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker-inc, 1/5 files)") {
@@ -969,7 +969,7 @@ public class Formatter {
 }
 `)
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", projDir)
-	if code != 0 || strings.TrimSpace(stdout) != "hi ja {ok}:A:B" {
+	if code != 0 || strings.TrimSpace(stdout) != "hi moka {ok}:A:B" {
 		t.Fatalf("ABI-cascade run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker-inc, 2/5 files)") {
@@ -1000,12 +1000,12 @@ import com.inc.util.Beta;
 
 public class Main {
     public static void main(String[] args) {
-        System.out.println(Greeter.greet("ja") + " " + Formatter.format("ok", 2) + ":" + Alpha.tag() + ":" + Beta.tag());
+        System.out.println(Greeter.greet("moka") + " " + Formatter.format("ok", 2) + ":" + Alpha.tag() + ":" + Beta.tag());
     }
 }
 `)
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", projDir)
-	if code != 0 || strings.TrimSpace(stdout) != "hi ja okok:A:B" {
+	if code != 0 || strings.TrimSpace(stdout) != "hi moka okok:A:B" {
 		t.Fatalf("post-fix run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker-inc, 2/5 files)") {
@@ -1031,7 +1031,7 @@ import com.inc.util.Alpha;
 
 public class Main {
     public static void main(String[] args) {
-        System.out.println(Greeter.greet("ja") + " " + Formatter.format("ok", 2) + ":" + Alpha.tag());
+        System.out.println(Greeter.greet("moka") + " " + Formatter.format("ok", 2) + ":" + Alpha.tag());
     }
 }
 `)
@@ -1043,7 +1043,7 @@ public class Main {
 	if _, hasBeta := entriesAfterDelete["com/inc/util/Beta.class"]; hasBeta {
 		t.Fatal("stale com/inc/util/Beta.class remained in rebuilt JAR after deleting Beta.java")
 	}
-	if got := runJavaJar(t, jdk, jarPath); got != "hi ja okok:A" {
+	if got := runJavaJar(t, jdk, jarPath); got != "hi moka okok:A" {
 		t.Fatalf("unexpected JAR output after deletion: %q", got)
 	}
 
@@ -1070,7 +1070,7 @@ func TestIntegrationLintStrictFileAndJson(t *testing.T) {
 	}
 	chdirTemp(t, projectDir)
 
-	writeJavaFile(t, projectDir, "ja.toml", "org = \"com.example\"\nname = \"lintproj\"\njava = 21\nmain = \"app.Main\"\n")
+	writeJavaFile(t, projectDir, "moka.toml", "org = \"com.example\"\nname = \"lintproj\"\njava = 21\nmain = \"app.Main\"\n")
 	writeJavaFile(t, projectDir, "src/main/app/Helper.java", `package app;
 
 import java.util.List;
@@ -1094,19 +1094,19 @@ public class Main {
 }
 `)
 
-	// 1. Project-wide ja lint --json --timing uses warm JaWorker and reports findings from both files.
+	// 1. Project-wide moka lint --json --timing uses warm MokaWorker and reports findings from both files.
 	code, stdout, stderr := execCLI(t, cacheDir, "", "lint", "--json", "--timing")
 	if code != 1 {
 		t.Fatalf("expected exit 1 on unconfigured lint findings, code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker,") {
-		t.Fatalf("expected warm JaWorker lint run, got stderr=%q", stderr)
+		t.Fatalf("expected warm MokaWorker lint run, got stderr=%q", stderr)
 	}
 	requireDaemonActive(t, jdk, cacheDir)
 
 	var allFindings []LintDiagnostic
 	if err := json.Unmarshal([]byte(stdout), &allFindings); err != nil {
-		t.Fatalf("decode ja lint --json: %v\n%s", err, stdout)
+		t.Fatalf("decode moka lint --json: %v\n%s", err, stdout)
 	}
 	seenRules := make(map[string]bool)
 	seenFiles := make(map[string]bool)
@@ -1123,13 +1123,13 @@ public class Main {
 		t.Fatalf("expected findings in both Helper.java and Main.java, got files=%v", seenFiles)
 	}
 
-	// 2. Single-file ja lint --file <path> --json resolves project deps yet emits only Main.java findings.
+	// 2. Single-file moka lint --file <path> --json resolves project deps yet emits only Main.java findings.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "--file", "src/main/app/Main.java", "--json", "--timing")
 	if code != 1 {
 		t.Fatalf("expected exit 1 on --file lint, code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker,") {
-		t.Fatalf("expected warm JaWorker on --file lint, got stderr=%q", stderr)
+		t.Fatalf("expected warm MokaWorker on --file lint, got stderr=%q", stderr)
 	}
 	var fileFindings []LintDiagnostic
 	if err := json.Unmarshal([]byte(stdout), &fileFindings); err != nil {
@@ -1145,7 +1145,7 @@ public class Main {
 	}
 
 	// 3. Configure [lint]: off + warn rules; exit 0 normally, exit 1 with --strict.
-	writeJavaFile(t, projectDir, "ja.toml", `org = "com.example"
+	writeJavaFile(t, projectDir, "moka.toml", `org = "com.example"
 name = "lintproj"
 java = 21
 main = "app.Main"
@@ -1185,7 +1185,7 @@ unchecked = "warn"
 	}
 
 	// 4. Configure "error" override -> blocks even without --strict and emits severity="error".
-	writeJavaFile(t, projectDir, "ja.toml", `org = "com.example"
+	writeJavaFile(t, projectDir, "moka.toml", `org = "com.example"
 name = "lintproj"
 java = 21
 main = "app.Main"
@@ -1215,7 +1215,7 @@ unchecked = "warn"
 	}
 
 	// 5. All rules set to "off" -> exit 0 and empty JSON array.
-	writeJavaFile(t, projectDir, "ja.toml", `org = "com.example"
+	writeJavaFile(t, projectDir, "moka.toml", `org = "com.example"
 name = "lintproj"
 java = 21
 main = "app.Main"
@@ -1257,7 +1257,7 @@ public final class Check {
 
 	root := t.TempDir()
 	localTestDepDir := filepath.Join(root, "testkit")
-	writeJavaFile(t, localTestDepDir, "ja.toml", "name = \"testkit\"\njava = 21\n")
+	writeJavaFile(t, localTestDepDir, "moka.toml", "name = \"testkit\"\njava = 21\n")
 	writeJavaFile(t, localTestDepDir, "src/main/testkit/Fixtures.java", `package testkit;
 public final class Fixtures {
     public static String token() { return "fixture-ok"; }
@@ -1270,7 +1270,7 @@ public final class Fixtures {
 	}
 	chdirTemp(t, appDir)
 
-	writeJavaFile(t, appDir, "ja.toml", "org = \"com.example\"\nname = \"app\"\njava = 21\nmain = \"app.Main\"\n")
+	writeJavaFile(t, appDir, "moka.toml", "org = \"com.example\"\nname = \"app\"\njava = 21\nmain = \"app.Main\"\n")
 	writeJavaFile(t, appDir, "src/main/resources/app.properties", "env=main\n")
 	writeJavaFile(t, appDir, "src/main/resources/shared.txt", "from-main\n")
 	writeJavaFile(t, appDir, "src/test/resources/app.properties", "env=test\n")
@@ -1319,19 +1319,19 @@ class LifecycleTest {
 `)
 
 	if code, _, stderr := execCLI(t, cacheDir, "", "add", "--test", "../testkit"); code != 0 {
-		t.Fatalf("ja add --test ../testkit failed: %s", stderr)
+		t.Fatalf("moka add --test ../testkit failed: %s", stderr)
 	}
 	if code, _, stderr := execCLI(t, cacheDir, "", "add", "--test", "com.example:test-check:1.0.0"); code != 0 {
-		t.Fatalf("ja add --test maven failed: %s", stderr)
+		t.Fatalf("moka add --test maven failed: %s", stderr)
 	}
 
-	// 1. Full test run with --jvm-arg=-Dfoo=bar and warm JaWorker.
+	// 1. Full test run with --jvm-arg=-Dfoo=bar and warm MokaWorker.
 	code, stdout, stderr := execCLI(t, cacheDir, "", "test", "--timing", "--jvm-arg=-Dfoo=bar")
 	if code != 0 || !strings.Contains(stdout, "3 passed, 0 failed") {
-		t.Fatalf("ja test failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka test failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker") {
-		t.Fatalf("expected warm worker compile during ja test, got stderr=%q", stderr)
+		t.Fatalf("expected warm worker compile during moka test, got stderr=%q", stderr)
 	}
 	requireDaemonActive(t, jdk, cacheDir)
 
@@ -1353,7 +1353,7 @@ class LifecycleTest {
 	// 4. --json keeps stdout clean and redirects test System.out to stderr.
 	code, jsonStdout, stderr := execCLI(t, cacheDir, "", "test", "--json", "--jvm-arg=-Dfoo=bar")
 	if code != 0 {
-		t.Fatalf("ja test --json failed: code=%d out=%q err=%q", code, jsonStdout, stderr)
+		t.Fatalf("moka test --json failed: code=%d out=%q err=%q", code, jsonStdout, stderr)
 	}
 	if strings.Contains(jsonStdout, "NOISY_TEST_STDOUT_MUST_GO_TO_STDERR") {
 		t.Fatalf("noisy test stdout leaked into JSON stdout:\n%s", jsonStdout)
@@ -1363,7 +1363,7 @@ class LifecycleTest {
 	}
 	var report testJSONReport
 	if err := json.Unmarshal([]byte(jsonStdout), &report); err != nil {
-		t.Fatalf("invalid JSON from ja test --json: %v\nraw=%s", err, jsonStdout)
+		t.Fatalf("invalid JSON from moka test --json: %v\nraw=%s", err, jsonStdout)
 	}
 	if report.Passed != 3 || report.Failed != 0 || len(report.Tests) != 3 {
 		t.Fatalf("unexpected JSON test summary: %+v", report)
@@ -1373,7 +1373,7 @@ class LifecycleTest {
 	fatJar := filepath.Join(appDir, "prod.jar")
 	code, _, stderr = execCLI(t, cacheDir, "", "build", "-o", fatJar)
 	if code != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", code, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", code, stderr)
 	}
 	entries, _ := readZipEntries(t, fatJar)
 	for name := range entries {
@@ -1443,7 +1443,7 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 	// Start daemon and verify running + valid PID.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "daemon", "start")
 	if code != 0 || !strings.HasPrefix(stdout, "started ") {
-		t.Fatalf("ja daemon start failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka daemon start failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	pid1 := parsePID(stdout)
 	if err := syscall.Kill(pid1, 0); err != nil {
@@ -1459,10 +1459,10 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 		t.Fatalf("expected running status for pid=%d, code=%d out=%q err=%q", pid1, code, stdout, stderr)
 	}
 
-	// Warm ja run reuses the already-running daemon PID.
+	// Warm moka run reuses the already-running daemon PID.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", javaFile)
 	if code != 0 || strings.TrimSpace(stdout) != "daemon-ok" {
-		t.Fatalf("warm ja run failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("warm moka run failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "(worker)") {
 		t.Fatalf("expected warm worker compile, got stderr=%q", stderr)
@@ -1472,27 +1472,27 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 		t.Fatalf("expected daemon pid=%d to stay active after warm run, got %q", pid1, stdout)
 	}
 
-	// ja clean removes cache subdirectories and stops the worker process cleanly.
+	// moka clean removes cache subdirectories and stops the worker process cleanly.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "clean")
 	if code != 0 || !strings.Contains(stdout, "cleaned ") {
-		t.Fatalf("ja clean failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka clean failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	assertProcessExited(t, pid1)
 	for _, subdir := range []string{"builds", "incremental", "worker", "tmp"} {
 		if _, err := os.Stat(filepath.Join(cacheDir, subdir)); !os.IsNotExist(err) {
-			t.Fatalf("expected %s removed after ja clean, err=%v", subdir, err)
+			t.Fatalf("expected %s removed after moka clean, err=%v", subdir, err)
 		}
 	}
 
 	code, stdout, _ = execCLI(t, cacheDir, "", "daemon", "status")
 	if code != 0 || !strings.HasPrefix(stdout, "stopped ") {
-		t.Fatalf("expected stopped status after ja clean, got %q", stdout)
+		t.Fatalf("expected stopped status after moka clean, got %q", stdout)
 	}
 
-	// Start daemon again, perform warm run, then explicitly test `ja daemon stop`.
+	// Start daemon again, perform warm run, then explicitly test `moka daemon stop`.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "daemon", "start")
 	if code != 0 || !strings.HasPrefix(stdout, "started ") {
-		t.Fatalf("second ja daemon start failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("second moka daemon start failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	pid2 := parsePID(stdout)
 	if pid := requireDaemonActive(t, jdk, cacheDir); pid != pid2 {
@@ -1501,17 +1501,17 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 
 	code, stdout, stderr = execCLI(t, cacheDir, "", "run", "--timing", javaFile)
 	if code != 0 || strings.TrimSpace(stdout) != "daemon-ok" || !strings.Contains(stderr, "(worker)") {
-		t.Fatalf("warm ja run #2 failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("warm moka run #2 failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
 	code, stdout, stderr = execCLI(t, cacheDir, "", "daemon", "stop")
 	if code != 0 || strings.TrimSpace(stdout) != "stopped" {
-		t.Fatalf("ja daemon stop failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka daemon stop failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	assertProcessExited(t, pid2)
 
 	code, stdout, _ = execCLI(t, cacheDir, "", "daemon", "status")
 	if code != 0 || !strings.HasPrefix(stdout, "stopped ") {
-		t.Fatalf("expected stopped status after ja daemon stop, got %q", stdout)
+		t.Fatalf("expected stopped status after moka daemon stop, got %q", stdout)
 	}
 }

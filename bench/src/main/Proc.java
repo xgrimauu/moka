@@ -20,8 +20,8 @@ final class Proc {
     private Proc() {}
 
     static Result run(Path workingDir, Map<String, String> environment, String... command) throws IOException, InterruptedException {
-        Path stdoutFile = Files.createTempFile("ja-bench-out", ".txt");
-        Path stderrFile = Files.createTempFile("ja-bench-err", ".txt");
+        Path stdoutFile = Files.createTempFile("moka-bench-out", ".txt");
+        Path stderrFile = Files.createTempFile("moka-bench-err", ".txt");
         try {
             ProcessBuilder builder = builder(workingDir, environment, command)
                     .redirectOutput(stdoutFile.toFile())

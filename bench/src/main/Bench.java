@@ -14,25 +14,25 @@ import java.util.stream.Stream;
 
 public final class Bench {
 
-    private static final Path JA_CACHE = Path.of("/tmp/ja-bench-java-cache");
-    private static final Path OUT = Path.of("/tmp/ja-bench-java-out");
+    private static final Path MOKA_CACHE = Path.of("/tmp/moka-bench-java-cache");
+    private static final Path OUT = Path.of("/tmp/moka-bench-java-out");
     private static final String GRADLE = Files.isExecutable(Path.of("/opt/homebrew/bin/gradle")) ? "/opt/homebrew/bin/gradle" : "gradle";
     private static final String HELLO_OUTPUT = "hello-single-file";
     private static final String AUTHOR_SERVICE = "src/main/java/com/xavi/microserver/service/AuthorService.java";
-    private static final Map<String, String> JA_ENV = Map.of("JA_CACHE_DIR", JA_CACHE.toString());
+    private static final Map<String, String> MOKA_ENV = Map.of("MOKA_CACHE_DIR", MOKA_CACHE.toString());
     private static final Map<String, String> NO_ENV = Map.of();
     private static final List<String> SUITE_FLAGS = List.of("--single", "--gson", "--multifile");
     private static final Pattern DAEMON_PID = Pattern.compile("pid=(\\d+)");
 
     private final Path root;
-    private final String ja;
+    private final String moka;
     private final String javac;
     private final String java;
 
     private Bench(Path root) {
         this.root = root;
-        Path localJa = root.resolve("../cli/ja").normalize();
-        this.ja = (Files.isExecutable(localJa) ? localJa : Path.of(System.getProperty("user.home"), ".local/bin/ja")).toString();
+        Path localMoka = root.resolve("../cli/moka").normalize();
+        this.moka = (Files.isExecutable(localMoka) ? localMoka : Path.of(System.getProperty("user.home"), ".local/bin/moka")).toString();
         this.javac = jdkTool("javac");
         this.java = jdkTool("java");
     }
@@ -41,12 +41,12 @@ public final class Bench {
         List<String> flags = List.of(args);
         for (String flag : flags) {
             if (!SUITE_FLAGS.contains(flag) && !flag.equals("--response-only")) {
-                System.err.println("usage: ja run -- [--single] [--gson] [--multifile] [--response-only]");
+                System.err.println("usage: moka run -- [--single] [--gson] [--multifile] [--response-only]");
                 System.exit(2);
             }
         }
         Path workingDir = Path.of("").toAbsolutePath();
-        Bench bench = new Bench(Files.isDirectory(workingDir.resolve("ja-app")) ? workingDir : workingDir.resolve("bench"));
+        Bench bench = new Bench(Files.isDirectory(workingDir.resolve("moka-app")) ? workingDir : workingDir.resolve("bench"));
         Files.createDirectories(OUT);
         try {
             if (flags.contains("--response-only")) {
@@ -64,7 +64,7 @@ public final class Bench {
                 bench.multiFile();
             }
         } finally {
-            Proc.runQuietly(null, JA_ENV, bench.ja, "daemon", "stop");
+            Proc.runQuietly(null, MOKA_ENV, bench.moka, "daemon", "stop");
             deleteTree(OUT);
         }
     }
@@ -72,64 +72,64 @@ public final class Bench {
     private void singleFile() throws Exception {
         Path suiteDir = root.resolve("single-file");
         Path helloFile = suiteDir.resolve("Hello.java");
-        String jaOutputDir = OUT.resolve("single-ja").toString();
+        String mokaOutputDir = OUT.resolve("single-moka").toString();
         String javacOutputDir = OUT.resolve("single-javac").toString();
         String originalSource = Files.readString(helloFile);
         try {
-            resetJa();
-            double[] jaCold = {ja(suiteDir, "build", "-o", jaOutputDir, "Hello.java")};
+            resetMoka();
+            double[] mokaCold = {moka(suiteDir, "build", "-o", mokaOutputDir, "Hello.java")};
             double[] javacCold = {time(suiteDir, javac, "-d", javacOutputDir, "Hello.java")};
 
             Files.writeString(helloFile, helloSource(100));
-            ja(suiteDir, "build", "-o", jaOutputDir, "Hello.java");
+            moka(suiteDir, "build", "-o", mokaOutputDir, "Hello.java");
 
-            double[] jaEdit = new double[5];
+            double[] mokaEdit = new double[5];
             double[] javacEdit = new double[5];
             for (int i = 0; i < 5; i++) {
                 Files.writeString(helloFile, helloSource(200 + i));
-                jaEdit[i] = ja(suiteDir, "build", "-o", jaOutputDir, "Hello.java");
+                mokaEdit[i] = moka(suiteDir, "build", "-o", mokaOutputDir, "Hello.java");
                 javacEdit[i] = time(suiteDir, javac, "-d", javacOutputDir, "Hello.java");
             }
 
-            double[] jaCached = new double[5];
+            double[] mokaCached = new double[5];
             for (int i = 0; i < 5; i++) {
-                jaCached[i] = ja(suiteDir, "build", "-o", jaOutputDir, "Hello.java");
+                mokaCached[i] = moka(suiteDir, "build", "-o", mokaOutputDir, "Hello.java");
             }
 
-            double[] jaEditRun = new double[5];
+            double[] mokaEditRun = new double[5];
             double[] javacJavaEditRun = new double[5];
             double[] launcherEditRun = new double[5];
             for (int i = 0; i < 5; i++) {
                 Files.writeString(helloFile, helloSource(400 + i));
-                jaEditRun[i] = output(HELLO_OUTPUT, suiteDir, JA_ENV, ja, "run", "Hello.java");
+                mokaEditRun[i] = output(HELLO_OUTPUT, suiteDir, MOKA_ENV, moka, "run", "Hello.java");
                 javacJavaEditRun[i] = time(suiteDir, javac, "-d", javacOutputDir, "Hello.java")
                         + output(HELLO_OUTPUT, suiteDir, NO_ENV, java, "-cp", javacOutputDir, "Hello");
                 launcherEditRun[i] = output(HELLO_OUTPUT, suiteDir, NO_ENV, java, "Hello.java");
             }
 
-            double[] jaCachedRun = new double[5];
+            double[] mokaCachedRun = new double[5];
             double[] launcherCachedRun = new double[5];
             for (int i = 0; i < 5; i++) {
-                jaCachedRun[i] = output(HELLO_OUTPUT, suiteDir, JA_ENV, ja, "run", "Hello.java");
+                mokaCachedRun[i] = output(HELLO_OUTPUT, suiteDir, MOKA_ENV, moka, "run", "Hello.java");
                 launcherCachedRun[i] = output(HELLO_OUTPUT, suiteDir, NO_ENV, java, "Hello.java");
             }
 
             System.out.println("=== Suite 1: Plain single Java file (single-file/Hello.java) ===\n");
             System.out.println("1. Cold build (no daemon, empty cache):");
-            row("ja build", jaCold);
-            row("javac", javacCold, jaCold);
+            row("moka build", mokaCold);
+            row("javac", javacCold, mokaCold);
             System.out.println("\n2. Warm edited build (edit Hello.java, median of 5):");
-            row("ja build (worker daemon)", jaEdit);
-            row("javac", javacEdit, jaEdit);
+            row("moka build (worker daemon)", mokaEdit);
+            row("javac", javacEdit, mokaEdit);
             System.out.println("\n3. Cached build (no changes, median of 5):");
-            row("ja build", jaCached);
+            row("moka build", mokaCached);
             System.out.println("\n4. Warm edited run (edit Hello.java, median of 5):");
-            row("ja run", jaEditRun);
-            row("javac + java", javacJavaEditRun, jaEditRun);
-            row("java Hello.java", launcherEditRun, jaEditRun);
+            row("moka run", mokaEditRun);
+            row("javac + java", javacJavaEditRun, mokaEditRun);
+            row("java Hello.java", launcherEditRun, mokaEditRun);
             System.out.println("\n5. Cached run (no changes, median of 5):");
-            row("ja run", jaCachedRun);
-            row("java Hello.java", launcherCachedRun, jaCachedRun);
+            row("moka run", mokaCachedRun);
+            row("java Hello.java", launcherCachedRun, mokaCachedRun);
             System.out.println();
         } finally {
             Files.writeString(helloFile, originalSource);
@@ -137,187 +137,187 @@ public final class Bench {
     }
 
     private record BuildResults(
-            double[] jaCold,
+            double[] mokaCold,
             double[] gradleCold,
-            double[] jaEdit,
+            double[] mokaEdit,
             double[] gradleEdit,
-            double[] jaCached,
+            double[] mokaCached,
             double[] gradleCached) {
 
         void print(String editedFile) {
             System.out.println("1. Cold build (no daemon, empty build cache):");
-            row("ja build (fat JAR)", jaCold);
-            row("gradle jar", gradleCold, jaCold);
-            System.out.println("\n2. Warm edited build (edit " + editedFile + ", median of " + jaEdit.length + "):");
-            row("ja build (fat JAR)", jaEdit);
-            row("gradle jar (config cache)", gradleEdit, jaEdit);
-            System.out.println("\n3. Cached build (no changes, median of " + jaCached.length + "):");
-            row("ja build (fat JAR)", jaCached);
-            row("gradle jar (config cache)", gradleCached, jaCached);
+            row("moka build (fat JAR)", mokaCold);
+            row("gradle jar", gradleCold, mokaCold);
+            System.out.println("\n2. Warm edited build (edit " + editedFile + ", median of " + mokaEdit.length + "):");
+            row("moka build (fat JAR)", mokaEdit);
+            row("gradle jar (config cache)", gradleEdit, mokaEdit);
+            System.out.println("\n3. Cached build (no changes, median of " + mokaCached.length + "):");
+            row("moka build (fat JAR)", mokaCached);
+            row("gradle jar (config cache)", gradleCached, mokaCached);
         }
     }
 
     private BuildResults measureBuildSuite(
-            Path jaAppDir,
+            Path mokaAppDir,
             Path gradleAppDir,
-            Path jaEditFile,
+            Path mokaEditFile,
             Path gradleEditFile,
             String jarPath,
             int warmups,
             IntFunction<String> sourceGen) throws IOException, InterruptedException {
-        resetJa();
+        resetMoka();
         Files.deleteIfExists(Path.of(jarPath));
         resetGradle(gradleAppDir);
-        double[] jaCold = {ja(jaAppDir, "build", "-o", jarPath)};
+        double[] mokaCold = {moka(mokaAppDir, "build", "-o", jarPath)};
         double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", "jar")};
 
         for (int i = 0; i < warmups; i++) {
             String source = sourceGen.apply(100 + i);
-            Files.writeString(jaEditFile, source);
-            ja(jaAppDir, "build", "-o", jarPath);
+            Files.writeString(mokaEditFile, source);
+            moka(mokaAppDir, "build", "-o", jarPath);
             Files.writeString(gradleEditFile, source);
             time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
         }
 
-        double[] jaEdit = new double[5];
+        double[] mokaEdit = new double[5];
         double[] gradleEdit = new double[5];
         for (int i = 0; i < 5; i++) {
             String source = sourceGen.apply(200 + i);
-            Files.writeString(jaEditFile, source);
-            jaEdit[i] = ja(jaAppDir, "build", "-o", jarPath);
+            Files.writeString(mokaEditFile, source);
+            mokaEdit[i] = moka(mokaAppDir, "build", "-o", jarPath);
             Files.writeString(gradleEditFile, source);
             gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
         }
 
         time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
-        double[] jaCached = new double[5];
+        double[] mokaCached = new double[5];
         double[] gradleCached = new double[5];
         for (int i = 0; i < 5; i++) {
-            jaCached[i] = ja(jaAppDir, "build", "-o", jarPath);
+            mokaCached[i] = moka(mokaAppDir, "build", "-o", jarPath);
             gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
         }
-        return new BuildResults(jaCold, gradleCold, jaEdit, gradleEdit, jaCached, gradleCached);
+        return new BuildResults(mokaCold, gradleCold, mokaEdit, gradleEdit, mokaCached, gradleCached);
     }
 
     private void gson() throws Exception {
-        Path jaAppDir = root.resolve("gson-app");
+        Path mokaAppDir = root.resolve("gson-app");
         Path gradleAppDir = root.resolve("gradle-gson-app");
-        Path jaMainFile = jaAppDir.resolve("src/main/Main.java");
+        Path mokaMainFile = mokaAppDir.resolve("src/main/Main.java");
         Path gradleMainFile = gradleAppDir.resolve("src/main/java/Main.java");
         String jarPath = OUT.resolve("gson-app.jar").toString();
-        String jaOriginal = Files.readString(jaMainFile);
+        String mokaOriginal = Files.readString(mokaMainFile);
         String gradleOriginal = Files.readString(gradleMainFile);
         try {
-            ja(jaAppDir, "sync");
-            output(HttpBench.EXPECTED_BODY, jaAppDir, JA_ENV, ja, "run");
-            ja(jaAppDir, "build", "-o", jarPath);
-            output(HttpBench.EXPECTED_BODY, jaAppDir, NO_ENV, java, "-jar", jarPath);
+            moka(mokaAppDir, "sync");
+            output(HttpBench.EXPECTED_BODY, mokaAppDir, MOKA_ENV, moka, "run");
+            moka(mokaAppDir, "build", "-o", jarPath);
+            output(HttpBench.EXPECTED_BODY, mokaAppDir, NO_ENV, java, "-jar", jarPath);
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "run");
 
-            BuildResults builds = measureBuildSuite(jaAppDir, gradleAppDir, jaMainFile, gradleMainFile, jarPath, 2, Bench::gsonSource);
+            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaMainFile, gradleMainFile, jarPath, 2, Bench::gsonSource);
 
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
-            double[] jaEditRun = new double[3];
+            double[] mokaEditRun = new double[3];
             double[] gradleEditRun = new double[3];
             for (int i = 0; i < 3; i++) {
-                Files.writeString(jaMainFile, gsonSource(400 + i));
-                jaEditRun[i] = output(HttpBench.EXPECTED_BODY, jaAppDir, JA_ENV, ja, "run");
+                Files.writeString(mokaMainFile, gsonSource(400 + i));
+                mokaEditRun[i] = output(HttpBench.EXPECTED_BODY, mokaAppDir, MOKA_ENV, moka, "run");
                 Files.writeString(gradleMainFile, gsonSource(400 + i));
                 gradleEditRun[i] = output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             }
 
-            double[] jaCachedRun = new double[3];
+            double[] mokaCachedRun = new double[3];
             double[] gradleCachedRun = new double[3];
             for (int i = 0; i < 3; i++) {
-                jaCachedRun[i] = output(HttpBench.EXPECTED_BODY, jaAppDir, JA_ENV, ja, "run");
+                mokaCachedRun[i] = output(HttpBench.EXPECTED_BODY, mokaAppDir, MOKA_ENV, moka, "run");
                 gradleCachedRun[i] = output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             }
 
             System.out.println("=== Suite 2: Java with Maven Central Gson (gson-app vs gradle-gson-app) ===");
-            System.out.println("=== VERIFIED: {\"author\":\"John Doe\"} on ja run, java -jar fat JAR and gradle run ===\n");
+            System.out.println("=== VERIFIED: {\"author\":\"John Doe\"} on moka run, java -jar fat JAR and gradle run ===\n");
             builds.print("Main.java");
             System.out.println("\n4. Warm edited run (edit Main.java, median of 3):");
-            row("ja run", jaEditRun);
-            row("gradle run (config cache)", gradleEditRun, jaEditRun);
+            row("moka run", mokaEditRun);
+            row("gradle run (config cache)", gradleEditRun, mokaEditRun);
             System.out.println("\n5. Cached run (no changes, median of 3):");
-            row("ja run", jaCachedRun);
-            row("gradle run (config cache)", gradleCachedRun, jaCachedRun);
+            row("moka run", mokaCachedRun);
+            row("gradle run (config cache)", gradleCachedRun, mokaCachedRun);
             System.out.println();
         } finally {
-            Files.writeString(jaMainFile, jaOriginal);
+            Files.writeString(mokaMainFile, mokaOriginal);
             Files.writeString(gradleMainFile, gradleOriginal);
         }
     }
 
     private void multiFile() throws Exception {
-        Path jaAppDir = root.resolve("ja-app");
+        Path mokaAppDir = root.resolve("moka-app");
         Path gradleAppDir = root.resolve("gradle-app");
-        Path jaAuthorFile = jaAppDir.resolve(AUTHOR_SERVICE);
+        Path mokaAuthorFile = mokaAppDir.resolve(AUTHOR_SERVICE);
         Path gradleAuthorFile = gradleAppDir.resolve(AUTHOR_SERVICE);
-        String jarPath = OUT.resolve("ja-app.jar").toString();
-        String jaOriginal = Files.readString(jaAuthorFile);
+        String jarPath = OUT.resolve("moka-app.jar").toString();
+        String mokaOriginal = Files.readString(mokaAuthorFile);
         String gradleOriginal = Files.readString(gradleAuthorFile);
         try {
-            BuildResults builds = measureBuildSuite(jaAppDir, gradleAppDir, jaAuthorFile, gradleAuthorFile, jarPath, 3, Bench::authorSource);
+            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaAuthorFile, gradleAuthorFile, jarPath, 3, Bench::authorSource);
 
             serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
-            double[] jaEditRun = new double[3];
+            double[] mokaEditRun = new double[3];
             double[] gradleEditRun = new double[3];
             for (int i = 0; i < 3; i++) {
-                Files.writeString(jaAuthorFile, authorSource(400 + i));
-                jaEditRun[i] = serverGet(jaAppDir, JA_ENV, ja, "run");
+                Files.writeString(mokaAuthorFile, authorSource(400 + i));
+                mokaEditRun[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
                 Files.writeString(gradleAuthorFile, authorSource(400 + i));
                 gradleEditRun[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             }
 
-            double[] jaCachedRun = new double[3];
+            double[] mokaCachedRun = new double[3];
             double[] gradleCachedRun = new double[3];
             for (int i = 0; i < 3; i++) {
-                jaCachedRun[i] = serverGet(jaAppDir, JA_ENV, ja, "run");
+                mokaCachedRun[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
                 gradleCachedRun[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             }
 
-            double jaRssMb = jaDaemonRssMb();
+            double mokaRssMb = mokaDaemonRssMb();
             double gradleRssMb = gradleDaemonRssMb();
 
-            HttpBench.Latency jaLatency = latency(jaAppDir, JA_ENV, ja, "run");
+            HttpBench.Latency mokaLatency = latency(mokaAppDir, MOKA_ENV, moka, "run");
             HttpBench.Latency gradleLatency = latency(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
 
-            System.out.println("=== Suite 3: Multi-file 18-file HTTP server (ja-app vs gradle-app) ===");
-            System.out.println("=== VERIFIED: GET /get returned HTTP 200 {\"author\":\"John Doe\"} on both ja and Gradle ===\n");
+            System.out.println("=== Suite 3: Multi-file 18-file HTTP server (moka-app vs gradle-app) ===");
+            System.out.println("=== VERIFIED: GET /get returned HTTP 200 {\"author\":\"John Doe\"} on both moka and Gradle ===\n");
             builds.print("AuthorService.java");
             System.out.println("\n4. Edit 1 file -> compile + start HTTP server + GET /get 200 (median of 3):");
-            row("ja run", jaEditRun);
-            row("gradle run (config cache)", gradleEditRun, jaEditRun);
+            row("moka run", mokaEditRun);
+            row("gradle run (config cache)", gradleEditRun, mokaEditRun);
             System.out.println("\n5. Unchanged -> start HTTP server + GET /get 200 (median of 3):");
-            row("ja run", jaCachedRun);
-            row("gradle run (config cache)", gradleCachedRun, jaCachedRun);
+            row("moka run", mokaCachedRun);
+            row("gradle run (config cache)", gradleCachedRun, mokaCachedRun);
             System.out.println("\n6. Resident daemon memory (RSS):");
-            System.out.printf("   %-30s%7.1f MB%n", "ja worker daemon:", jaRssMb);
+            System.out.printf("   %-30s%7.1f MB%n", "moka worker daemon:", mokaRssMb);
             System.out.printf("   %-30s%7.1f MB%s%n", "gradle daemon:", gradleRssMb,
-                    jaRssMb > 0 ? "  (%.1fx more memory)".formatted(gradleRssMb / jaRssMb) : "");
+                    mokaRssMb > 0 ? "  (%.1fx more memory)".formatted(gradleRssMb / mokaRssMb) : "");
             System.out.println();
-            printLatency(jaLatency, gradleLatency);
+            printLatency(mokaLatency, gradleLatency);
         } finally {
-            Files.writeString(jaAuthorFile, jaOriginal);
+            Files.writeString(mokaAuthorFile, mokaOriginal);
             Files.writeString(gradleAuthorFile, gradleOriginal);
         }
     }
 
     private void responseOnly() throws Exception {
-        HttpBench.Latency jaLatency = latency(root.resolve("ja-app"), JA_ENV, ja, "run");
+        HttpBench.Latency mokaLatency = latency(root.resolve("moka-app"), MOKA_ENV, moka, "run");
         HttpBench.Latency gradleLatency = latency(root.resolve("gradle-app"), NO_ENV, GRADLE, "--configuration-cache", "run");
-        printLatency(jaLatency, gradleLatency);
+        printLatency(mokaLatency, gradleLatency);
     }
 
-    private static void printLatency(HttpBench.Latency jaLatency, HttpBench.Latency gradleLatency) {
+    private static void printLatency(HttpBench.Latency mokaLatency, HttpBench.Latency gradleLatency) {
         System.out.println("7. HTTP GET /get response time (first request + 200 warmup + 1000 measured keep-alive requests):");
-        System.out.printf("   %-30s%s%n", "ja run:", jaLatency.format());
+        System.out.printf("   %-30s%s%n", "moka run:", mokaLatency.format());
         System.out.printf("   %-30s%s%n", "gradle run:", gradleLatency.format());
     }
 
-    private double ja(Path workingDir, String... args) throws IOException, InterruptedException {
-        return Proc.run(workingDir, JA_ENV, command(ja, args)).ms();
+    private double moka(Path workingDir, String... args) throws IOException, InterruptedException {
+        return Proc.run(workingDir, MOKA_ENV, command(moka, args)).ms();
     }
 
     private static double time(Path workingDir, String... command) throws IOException, InterruptedException {
@@ -349,8 +349,8 @@ public final class Bench {
         }
     }
 
-    private double jaDaemonRssMb() throws IOException, InterruptedException {
-        Matcher matcher = DAEMON_PID.matcher(Proc.run(null, JA_ENV, ja, "daemon", "status").out());
+    private double mokaDaemonRssMb() throws IOException, InterruptedException {
+        Matcher matcher = DAEMON_PID.matcher(Proc.run(null, MOKA_ENV, moka, "daemon", "status").out());
         return matcher.find() ? rssMb(matcher.group(1)) : 0;
     }
 
@@ -368,13 +368,13 @@ public final class Bench {
                 .orElse(0);
     }
 
-    private void resetJa() throws IOException, InterruptedException {
-        Proc.runQuietly(null, JA_ENV, ja, "daemon", "stop");
-        if (!Files.isDirectory(JA_CACHE)) {
+    private void resetMoka() throws IOException, InterruptedException {
+        Proc.runQuietly(null, MOKA_ENV, moka, "daemon", "stop");
+        if (!Files.isDirectory(MOKA_CACHE)) {
             return;
         }
         // Keep downloaded Maven JARs so cold builds measure compilation, not network.
-        try (Stream<Path> entries = Files.list(JA_CACHE)) {
+        try (Stream<Path> entries = Files.list(MOKA_CACHE)) {
             for (Path entry : entries.filter(entry -> !entry.getFileName().toString().equals("deps")).toList()) {
                 deleteTree(entry);
             }
@@ -402,8 +402,8 @@ public final class Bench {
         System.out.printf("   %-30s%s%n", label + ":", Stats.summary(samples));
     }
 
-    private static void row(String label, double[] samples, double[] jaSamples) {
-        System.out.printf("   %-30s%s  %s%n", label + ":", Stats.summary(samples), Stats.versus(samples, jaSamples));
+    private static void row(String label, double[] samples, double[] mokaSamples) {
+        System.out.printf("   %-30s%s  %s%n", label + ":", Stats.summary(samples), Stats.versus(samples, mokaSamples));
     }
 
     private static String[] command(String program, String... args) {

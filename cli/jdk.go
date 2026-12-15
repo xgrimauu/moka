@@ -70,7 +70,7 @@ func detectJDK(cacheDir string) (JDK, error) {
 }
 
 func locateJDKBinaries() (javaPath, javacPath, home string, err error) {
-	for _, envVar := range []string{"JA_JAVA_HOME", "JAVA_HOME"} {
+	for _, envVar := range []string{"MOKA_JAVA_HOME", "JAVA_HOME"} {
 		candidate := strings.TrimSpace(os.Getenv(envVar))
 		if candidate == "" {
 			continue
@@ -80,8 +80,8 @@ func locateJDKBinaries() (javaPath, javacPath, home string, err error) {
 		if isExecutableFile(javaBin) && isExecutableFile(javacBin) {
 			return javaBin, javacBin, candidate, nil
 		}
-		if envVar == "JA_JAVA_HOME" {
-			return "", "", "", fmt.Errorf("JA_JAVA_HOME=%q does not contain bin/java and bin/javac", candidate)
+		if envVar == "MOKA_JAVA_HOME" {
+			return "", "", "", fmt.Errorf("MOKA_JAVA_HOME=%q does not contain bin/java and bin/javac", candidate)
 		}
 	}
 

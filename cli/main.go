@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-var jaVersion = "0.3.0"
+var mokaVersion = "0.3.0"
 
 type stringSliceFlag []string
 
@@ -68,27 +68,27 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printUsage(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "ja: unknown command %q\n\n", args[0])
+		fmt.Fprintf(stderr, "moka: unknown command %q\n\n", args[0])
 		printUsage(stderr)
 		return 2
 	}
 }
 
 func printUsage(writer io.Writer) {
-	fmt.Fprint(writer, `ja - fast Java build and run tool
+	fmt.Fprint(writer, `moka - fast Java build and run tool
 
 Usage:
-  ja run [flags] [file.java|dir] [args...]
-  ja build [flags] [file.java|dir]
-  ja test [flags] [dir]
-  ja lint [flags] [dir]
-  ja init [flags] [name]
-  ja add [--processor|--test] [--name <alias>] <path|repo@ref|group:artifact:version>
-  ja sync
-  ja deps [--json]
-  ja daemon <start|stop|status>
-  ja clean [--all]
-  ja version
+  moka run [flags] [file.java|dir] [args...]
+  moka build [flags] [file.java|dir]
+  moka test [flags] [dir]
+  moka lint [flags] [dir]
+  moka init [flags] [name]
+  moka add [--processor|--test] [--name <alias>] <path|repo@ref|group:artifact:version>
+  moka sync
+  moka deps [--json]
+  moka daemon <start|stop|status>
+  moka clean [--all]
+  moka version
 
 Flags for run:
   --release <ver>     Target Java release version
@@ -236,7 +236,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja run: %v\n", err)
+		fmt.Fprintf(stderr, "moka run: %v\n", err)
 		return 1
 	}
 
@@ -258,7 +258,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	absTarget, _ := filepath.Abs(targetPath)
 	mainClass, err := selectMainClass(compileResult.MainClasses, filepath.Base(absTarget), explicitMain)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja run: %v\n", err)
+		fmt.Fprintf(stderr, "moka run: %v\n", err)
 		return 1
 	}
 
@@ -284,7 +284,7 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if err != nil {
-		fmt.Fprintf(stderr, "ja run: %v\n", err)
+		fmt.Fprintf(stderr, "moka run: %v\n", err)
 		return 1
 	}
 	return exitCode
@@ -319,7 +319,7 @@ func cmdBuild(args []string, stderr io.Writer) int {
 
 	positionalArgs := flagSet.Args()
 	if len(positionalArgs) > 1 {
-		fmt.Fprintln(stderr, "ja build: expected a single <file.java|dir>")
+		fmt.Fprintln(stderr, "moka build: expected a single <file.java|dir>")
 		return 2
 	}
 	targetPath := "."
@@ -329,7 +329,7 @@ func cmdBuild(args []string, stderr io.Writer) int {
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja build: %v\n", err)
+		fmt.Fprintf(stderr, "moka build: %v\n", err)
 		return 1
 	}
 
@@ -369,17 +369,17 @@ func cmdBuild(args []string, stderr io.Writer) int {
 			}
 		}
 		if err := writeFatJar(outputPath, compileResult.ClassesDir, mainResourcesDir, deps.Classpaths(), mainClass); err != nil {
-			fmt.Fprintf(stderr, "ja build: write jar %s: %v\n", outputPath, err)
+			fmt.Fprintf(stderr, "moka build: write jar %s: %v\n", outputPath, err)
 			return 1
 		}
 	} else {
 		if err := copyClassesDir(compileResult.ClassesDir, outputPath); err != nil {
-			fmt.Fprintf(stderr, "ja build: write classes to %s: %v\n", outputPath, err)
+			fmt.Fprintf(stderr, "moka build: write classes to %s: %v\n", outputPath, err)
 			return 1
 		}
 		if mainResourcesDir != "" {
 			if err := copyClassesDir(mainResourcesDir, outputPath); err != nil {
-				fmt.Fprintf(stderr, "ja build: write resources to %s: %v\n", outputPath, err)
+				fmt.Fprintf(stderr, "moka build: write resources to %s: %v\n", outputPath, err)
 				return 1
 			}
 		}
@@ -403,7 +403,7 @@ func printStageTiming(stderr io.Writer, depsDuration time.Duration, depCount int
 		fmt.Sprintf("%s %s", stageLabel, formatDuration(stageDuration)),
 		fmt.Sprintf("total %s", formatDuration(totalDuration)),
 	)
-	fmt.Fprintf(stderr, "ja: %s\n", strings.Join(parts, ", "))
+	fmt.Fprintf(stderr, "moka: %s\n", strings.Join(parts, ", "))
 }
 
 func cmdLint(args []string, stdout, stderr io.Writer) int {
@@ -433,7 +433,7 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 
 	positionalArgs := flagSet.Args()
 	if len(positionalArgs) > 1 {
-		fmt.Fprintln(stderr, "ja lint: expected at most one directory or file")
+		fmt.Fprintln(stderr, "moka lint: expected at most one directory or file")
 		return 2
 	}
 
@@ -448,13 +448,13 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja lint: %v\n", err)
+		fmt.Fprintf(stderr, "moka lint: %v\n", err)
 		return 1
 	}
 
 	lintResult, err := runLint(jdk, cacheDir, projectDir, options)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja lint: %v\n", err)
+		fmt.Fprintf(stderr, "moka lint: %v\n", err)
 		return 1
 	}
 
@@ -467,7 +467,7 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 		}
 		encoded, err := json.MarshalIndent(outputDiagnostics, "", "  ")
 		if err != nil {
-			fmt.Fprintf(stderr, "ja lint: encode json: %v\n", err)
+			fmt.Fprintf(stderr, "moka lint: encode json: %v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, string(encoded))
@@ -487,7 +487,7 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 		if lintResult.UsedWorker {
 			mode = "worker"
 		}
-		fmt.Fprintf(stderr, "ja: lint %s (%s, %d files, %d findings)\n",
+		fmt.Fprintf(stderr, "moka: lint %s (%s, %d files, %d findings)\n",
 			formatDuration(lintResult.Duration),
 			mode,
 			lintResult.FileCount,
@@ -519,15 +519,15 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 
 	workingDir, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja init: %v\n", err)
+		fmt.Fprintf(stderr, "moka init: %v\n", err)
 		return 1
 	}
 
 	if _, exists, err := loadManifest(workingDir); err != nil {
-		fmt.Fprintf(stderr, "ja init: %v\n", err)
+		fmt.Fprintf(stderr, "moka init: %v\n", err)
 		return 1
 	} else if exists {
-		fmt.Fprintln(stderr, "ja init: ja.toml already exists")
+		fmt.Fprintln(stderr, "moka init: moka.toml already exists")
 		return 1
 	}
 
@@ -535,7 +535,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	if flagSet.NArg() == 1 {
 		name = flagSet.Arg(0)
 	} else if flagSet.NArg() > 1 {
-		fmt.Fprintln(stderr, "ja init: expected at most one project name")
+		fmt.Fprintln(stderr, "moka init: expected at most one project name")
 		return 2
 	}
 
@@ -555,18 +555,18 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		Main: "Main",
 	}
 	if err := saveManifest(workingDir, manifest); err != nil {
-		fmt.Fprintf(stderr, "ja init: %v\n", err)
+		fmt.Fprintf(stderr, "moka init: %v\n", err)
 		return 1
 	}
 
 	mainDir := filepath.Join(workingDir, "src", "main")
 	testDir := filepath.Join(workingDir, "src", "test")
 	if err := os.MkdirAll(mainDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "ja init: %v\n", err)
+		fmt.Fprintf(stderr, "moka init: %v\n", err)
 		return 1
 	}
 	if err := os.MkdirAll(testDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "ja init: %v\n", err)
+		fmt.Fprintf(stderr, "moka init: %v\n", err)
 		return 1
 	}
 
@@ -574,7 +574,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	if _, err := os.Stat(mainFile); os.IsNotExist(err) {
 		starter := fmt.Sprintf("public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello from %s!\");\n    }\n}\n", name)
 		if err := os.WriteFile(mainFile, []byte(starter), 0o644); err != nil {
-			fmt.Fprintf(stderr, "ja init: %v\n", err)
+			fmt.Fprintf(stderr, "moka init: %v\n", err)
 			return 1
 		}
 	}
@@ -602,27 +602,27 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if asProcessor && asTest {
-		fmt.Fprintln(stderr, "ja add: cannot combine --processor and --test")
+		fmt.Fprintln(stderr, "moka add: cannot combine --processor and --test")
 		return 2
 	}
 	if flagSet.NArg() != 1 {
-		fmt.Fprintln(stderr, "ja add: expected a dependency spec (<path>, <repo>@<ref>, or <group>:<artifact>:<version>)")
+		fmt.Fprintln(stderr, "moka add: expected a dependency spec (<path>, <repo>@<ref>, or <group>:<artifact>:<version>)")
 		return 2
 	}
 	spec := strings.TrimSpace(flagSet.Arg(0))
 
 	workingDir, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
+		fmt.Fprintf(stderr, "moka add: %v\n", err)
 		return 1
 	}
 	manifest, exists, err := loadManifest(workingDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
+		fmt.Fprintf(stderr, "moka add: %v\n", err)
 		return 1
 	}
 	if !exists {
-		fmt.Fprintln(stderr, "ja add: no ja.toml found; run `ja init` first")
+		fmt.Fprintln(stderr, "moka add: no moka.toml found; run `moka init` first")
 		return 1
 	}
 
@@ -641,11 +641,11 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		if isLocalDepSpec(workingDir, spec) {
 			localPath := resolveLocalPath(workingDir, spec)
 			if !strings.HasSuffix(localPath, ".jar") {
-				fmt.Fprintf(stderr, "ja add: local processor %s must be a .jar file\n", spec)
+				fmt.Fprintf(stderr, "moka add: local processor %s must be a .jar file\n", spec)
 				return 1
 			}
 			if _, err := os.Stat(localPath); err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			if alias == "" {
@@ -657,11 +657,11 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		} else {
 			mavenCoord, err := parseMavenCoord(spec)
 			if err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			if err := checkProcessorSupported(mavenCoord); err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			manifest.Processors[mavenCoord.GA()] = mavenCoord.Version
@@ -682,7 +682,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		case isLocalDepSpec(workingDir, spec):
 			localPath := resolveLocalPath(workingDir, spec)
 			if _, err := os.Stat(localPath); err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			if alias == "" {
@@ -705,7 +705,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		case looksLikeMavenSpec(spec):
 			mavenCoord, err := parseMavenCoord(spec)
 			if err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			if *mavenMapPtr == nil {
@@ -718,7 +718,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		default:
 			gitSpec, err := parseGitSpec(spec)
 			if err != nil {
-				fmt.Fprintf(stderr, "ja add: %v\n", err)
+				fmt.Fprintf(stderr, "moka add: %v\n", err)
 				return 1
 			}
 			if alias == "" {
@@ -734,14 +734,14 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := upsertManifestEntry(workingDir, section, entryKey, entryValue); err != nil {
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
+		fmt.Fprintf(stderr, "moka add: %v\n", err)
 		return 1
 	}
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
 		restore()
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
+		fmt.Fprintf(stderr, "moka add: %v\n", err)
 		return 1
 	}
 
@@ -752,7 +752,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 	deps, err := resolveProjectDeps(jdk, cacheDir, workingDir, manifest, options, true)
 	if err != nil {
 		restore()
-		fmt.Fprintf(stderr, "ja add: %v\n", err)
+		fmt.Fprintf(stderr, "moka add: %v\n", err)
 		return 1
 	}
 
@@ -773,7 +773,7 @@ func looksLikeMavenSpec(spec string) bool {
 
 func cmdSync(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 1 {
-		fmt.Fprintln(stderr, "ja sync: expected at most one directory")
+		fmt.Fprintln(stderr, "moka sync: expected at most one directory")
 		return 2
 	}
 	projectDir := "."
@@ -783,17 +783,17 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 
 	manifest, exists, err := loadManifest(projectDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja sync: %v\n", err)
+		fmt.Fprintf(stderr, "moka sync: %v\n", err)
 		return 1
 	}
 	if !exists {
-		fmt.Fprintln(stderr, "ja sync: no ja.toml found")
+		fmt.Fprintln(stderr, "moka sync: no moka.toml found")
 		return 1
 	}
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja sync: %v\n", err)
+		fmt.Fprintf(stderr, "moka sync: %v\n", err)
 		return 1
 	}
 
@@ -803,7 +803,7 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 	}
 	deps, err := resolveProjectDeps(jdk, cacheDir, projectDir, manifest, options, true)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja sync: %v\n", err)
+		fmt.Fprintf(stderr, "moka sync: %v\n", err)
 		return 1
 	}
 
@@ -825,7 +825,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if flagSet.NArg() > 1 {
-		fmt.Fprintln(stderr, "ja deps: expected at most one directory")
+		fmt.Fprintln(stderr, "moka deps: expected at most one directory")
 		return 2
 	}
 	projectDir := "."
@@ -835,17 +835,17 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 
 	manifest, exists, err := loadManifest(projectDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja deps: %v\n", err)
+		fmt.Fprintf(stderr, "moka deps: %v\n", err)
 		return 1
 	}
 	if !exists {
-		fmt.Fprintln(stderr, "ja deps: no ja.toml found")
+		fmt.Fprintln(stderr, "moka deps: no moka.toml found")
 		return 1
 	}
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja deps: %v\n", err)
+		fmt.Fprintf(stderr, "moka deps: %v\n", err)
 		return 1
 	}
 
@@ -855,7 +855,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 	}
 	deps, err := resolveProjectDeps(jdk, cacheDir, projectDir, manifest, options, false)
 	if err != nil {
-		fmt.Fprintf(stderr, "ja deps: %v\n", err)
+		fmt.Fprintf(stderr, "moka deps: %v\n", err)
 		return 1
 	}
 
@@ -878,7 +878,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 		}
 		encoded, err := json.MarshalIndent(items, "", "  ")
 		if err != nil {
-			fmt.Fprintf(stderr, "ja deps: encode json: %v\n", err)
+			fmt.Fprintf(stderr, "moka deps: encode json: %v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, string(encoded))
@@ -902,13 +902,13 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 1 {
-		fmt.Fprintln(stderr, "ja daemon: expected start, stop, or status")
+		fmt.Fprintln(stderr, "moka daemon: expected start, stop, or status")
 		return 2
 	}
 
 	cacheDir, jdk, err := resolveToolchain()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja daemon: %v\n", err)
+		fmt.Fprintf(stderr, "moka daemon: %v\n", err)
 		return 1
 	}
 
@@ -924,7 +924,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 	case "start":
 		socketPath, err := ensureDaemonRunning(jdk, cacheDir)
 		if err != nil {
-			fmt.Fprintf(stderr, "ja daemon start: %v\n", err)
+			fmt.Fprintf(stderr, "moka daemon start: %v\n", err)
 			return 1
 		}
 		status := getDaemonStatus(jdk, cacheDir)
@@ -933,7 +933,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 	case "stop":
 		stopped, err := stopDaemon(jdk, cacheDir)
 		if err != nil {
-			fmt.Fprintf(stderr, "ja daemon stop: %v\n", err)
+			fmt.Fprintf(stderr, "moka daemon stop: %v\n", err)
 			return 1
 		}
 		if stopped {
@@ -943,7 +943,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	default:
-		fmt.Fprintf(stderr, "ja daemon: unknown action %q (expected start, stop, or status)\n", args[0])
+		fmt.Fprintf(stderr, "moka daemon: unknown action %q (expected start, stop, or status)\n", args[0])
 		return 2
 	}
 }
@@ -960,12 +960,12 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if flagSet.NArg() != 0 {
-		fmt.Fprintln(stderr, "ja clean: unexpected arguments")
+		fmt.Fprintln(stderr, "moka clean: unexpected arguments")
 		return 2
 	}
 	cacheDir, err := resolveCacheDir()
 	if err != nil {
-		fmt.Fprintf(stderr, "ja clean: %v\n", err)
+		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
 	if jdk, err := detectJDK(cacheDir); err == nil {
@@ -977,7 +977,7 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, subdir := range subdirs {
 		if err := os.RemoveAll(filepath.Join(cacheDir, subdir)); err != nil {
-			fmt.Fprintf(stderr, "ja clean: remove %s: %v\n", subdir, err)
+			fmt.Fprintf(stderr, "moka clean: remove %s: %v\n", subdir, err)
 			return 1
 		}
 	}
@@ -989,10 +989,10 @@ func cmdVersion(stdout io.Writer) int {
 	cacheDir, _ := resolveCacheDir()
 	jdk, err := detectJDK(cacheDir)
 	if err != nil {
-		fmt.Fprintf(stdout, "ja %s (no JDK detected)\n", jaVersion)
+		fmt.Fprintf(stdout, "moka %s (no JDK detected)\n", mokaVersion)
 		return 0
 	}
-	fmt.Fprintf(stdout, "ja %s (jdk %s at %s)\n", jaVersion, jdk.Version, jdk.Home)
+	fmt.Fprintf(stdout, "moka %s (jdk %s at %s)\n", mokaVersion, jdk.Version, jdk.Home)
 	return 0
 }
 
@@ -1224,7 +1224,7 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		})
 	}
 
-	tempFile, err := os.CreateTemp(filepath.Dir(jarPath), ".ja-jar-*.tmp")
+	tempFile, err := os.CreateTemp(filepath.Dir(jarPath), ".moka-jar-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -1287,7 +1287,7 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 
 	var manifest strings.Builder
 	manifest.WriteString("Manifest-Version: 1.0\r\n")
-	manifest.WriteString("Created-By: ja " + jaVersion + "\r\n")
+	manifest.WriteString("Created-By: moka " + mokaVersion + "\r\n")
 	if hasMultiRelease {
 		manifest.WriteString("Multi-Release: true\r\n")
 	}
@@ -1552,7 +1552,7 @@ func printCompileError(stderr io.Writer, subcommand string, err error) {
 		fmt.Fprintln(stderr, compileErr.Error())
 		return
 	}
-	fmt.Fprintf(stderr, "ja %s: %v\n", subcommand, err)
+	fmt.Fprintf(stderr, "moka %s: %v\n", subcommand, err)
 }
 
 func compileModeLabel(result CompileResult) string {

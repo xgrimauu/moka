@@ -31,7 +31,7 @@ jobs:
 
       - name: Rebuild worker JAR and run full test suite
         run: |
-          rm -f cli/worker/ja-worker.jar
+          rm -f cli/worker/moka-worker.jar
           make worker test
 
       - name: Cross-compile release archives and checksums
@@ -40,7 +40,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
           else
-            VERSION="$(sed -n 's/^var jaVersion = "\(.*\)"/\1/p' cli/main.go)"
+            VERSION="$(sed -n 's/^var mokaVersion = "\(.*\)"/\1/p' cli/main.go)"
             TAG="v${VERSION}"
           fi
 
@@ -51,17 +51,17 @@ jobs:
             os="${target%/*}"
             arch="${target#*/}"
             stage="dist/stage_${os}_${arch}"
-            archive="ja_${VERSION}_${os}_${arch}.tar.gz"
+            archive="moka_${VERSION}_${os}_${arch}.tar.gz"
             mkdir -p "${stage}"
             CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" \
               go build -C cli -trimpath \
-              -ldflags "-s -w -X main.jaVersion=${VERSION}" \
-              -o "${PWD}/${stage}/ja" .
-            tar -C "${stage}" -czf "dist/${archive}" ja
+              -ldflags "-s -w -X main.mokaVersion=${VERSION}" \
+              -o "${PWD}/${stage}/moka" .
+            tar -C "${stage}" -czf "dist/${archive}" moka
             rm -rf "${stage}"
           done
 
-          (cd dist && sha256sum ja_*.tar.gz > checksums.txt)
+          (cd dist && sha256sum moka_*.tar.gz > checksums.txt)
           cat dist/checksums.txt
 
       - name: Publish GitHub Release
@@ -70,9 +70,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/ja_*.tar.gz dist/checksums.txt --clobber
+            gh release upload "${GITHUB_REF_NAME}" dist/moka_*.tar.gz dist/checksums.txt --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" dist/ja_*.tar.gz dist/checksums.txt \
+            gh release create "${GITHUB_REF_NAME}" dist/moka_*.tar.gz dist/checksums.txt \
               --title "${GITHUB_REF_NAME}" \
               --generate-notes
           fi

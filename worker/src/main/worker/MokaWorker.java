@@ -24,7 +24,7 @@ import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
-public final class JaWorker {
+public final class MokaWorker {
     private static final Object COMPILE_LOCK = new Object();
     private static final JavaCompiler COMPILER = ToolProvider.getSystemJavaCompiler();
     private static final AtomicLong LAST_ACTIVITY = new AtomicLong(System.nanoTime());
@@ -113,7 +113,7 @@ public final class JaWorker {
                         shutdownDaemon(serverChannel, socketPath);
                     }
                 }
-            }, "ja-idle-watchdog");
+            }, "moka-idle-watchdog");
             watchdog.setDaemon(true);
             watchdog.start();
         }

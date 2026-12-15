@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const cacheFormatVersion = "ja-cache-v4"
+const cacheFormatVersion = "moka-cache-v4"
 
 type sourceFile struct {
 	AbsPath string
@@ -26,21 +26,21 @@ type CacheMeta struct {
 }
 
 func resolveCacheDir() (string, error) {
-	if envCacheDir := os.Getenv("JA_CACHE_DIR"); envCacheDir != "" {
+	if envCacheDir := os.Getenv("MOKA_CACHE_DIR"); envCacheDir != "" {
 		if err := os.MkdirAll(envCacheDir, 0o755); err != nil {
-			return "", fmt.Errorf("create JA_CACHE_DIR %q: %w", envCacheDir, err)
+			return "", fmt.Errorf("create MOKA_CACHE_DIR %q: %w", envCacheDir, err)
 		}
 		return envCacheDir, nil
 	}
 
 	if userCacheDir, err := os.UserCacheDir(); err == nil && userCacheDir != "" {
-		cacheDir := filepath.Join(userCacheDir, "ja")
+		cacheDir := filepath.Join(userCacheDir, "moka")
 		if err := os.MkdirAll(cacheDir, 0o755); err == nil {
 			return cacheDir, nil
 		}
 	}
 
-	fallbackDir := filepath.Join(os.TempDir(), fmt.Sprintf("ja-cache-%d", os.Getuid()))
+	fallbackDir := filepath.Join(os.TempDir(), fmt.Sprintf("moka-cache-%d", os.Getuid()))
 	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
 		return "", fmt.Errorf("create cache dir %q: %w", fallbackDir, err)
 	}

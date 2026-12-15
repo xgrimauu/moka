@@ -3,8 +3,8 @@ JAR ?= jar
 GO ?= go
 
 WORKER_SRCS := $(shell find worker/src/main -name '*.java' | sort)
-WORKER_JAR := cli/worker/ja-worker.jar
-JA_BIN := cli/ja
+WORKER_JAR := cli/worker/moka-worker.jar
+MOKA_BIN := cli/moka
 
 .PHONY: all build worker test install link bench clean
 
@@ -20,25 +20,25 @@ $(WORKER_JAR): $(WORKER_SRCS)
 	@rm -rf worker/.build
 
 build: $(WORKER_JAR)
-	$(GO) build -C cli -o ja .
+	$(GO) build -C cli -o moka .
 
 test: build
 	$(GO) vet -C cli ./...
 	$(GO) test -C cli -race ./...
-	./$(JA_BIN) lint worker
-	./$(JA_BIN) test worker
+	./$(MOKA_BIN) lint worker
+	./$(MOKA_BIN) test worker
 
 install: build
 	mkdir -p $(HOME)/.local/bin
-	rm -f $(HOME)/.local/bin/ja
-	install -m 755 $(JA_BIN) $(HOME)/.local/bin/ja
+	rm -f $(HOME)/.local/bin/moka
+	install -m 755 $(MOKA_BIN) $(HOME)/.local/bin/moka
 
 link: build
 	mkdir -p $(HOME)/.local/bin
-	ln -sf $(CURDIR)/$(JA_BIN) $(HOME)/.local/bin/ja
+	ln -sf $(CURDIR)/$(MOKA_BIN) $(HOME)/.local/bin/moka
 
 bench: build
-	./$(JA_BIN) run bench
+	./$(MOKA_BIN) run bench
 
 clean:
-	rm -rf worker/.build $(JA_BIN)
+	rm -rf worker/.build $(MOKA_BIN)

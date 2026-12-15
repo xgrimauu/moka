@@ -136,7 +136,7 @@ class PlainStageOneTest {
 		t.Fatalf("unexpected plainTests: %+v", plainTests)
 	}
 
-	// Running ja test without LauncherFactory on classpath gives an actionable error.
+	// Running moka test without LauncherFactory on classpath gives an actionable error.
 	exitCode, _, stderr := execCLI(t, cacheDir, "", "test", "--no-daemon", projectDir)
 	if exitCode == 0 || !strings.Contains(stderr, "junit-platform-launcher") {
 		t.Fatalf("expected missing launcher error, got code=%d stderr=%q", exitCode, stderr)
@@ -233,10 +233,10 @@ public final class Helper {
 	}))
 	defer repo.Close()
 
-	t.Setenv("JA_MAVEN_REPO", repo.URL)
+	t.Setenv("MOKA_MAVEN_REPO", repo.URL)
 
 	appDir := t.TempDir()
-	writeJavaFile(t, appDir, "ja.toml", "name = \"app\"\njava = 21\nmain = \"app.Main\"\n")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\njava = 21\nmain = \"app.Main\"\n")
 	writeJavaFile(t, appDir, "src/main/app/Main.java", `package app;
 public class Main {
     public static void main(String[] args) { System.out.println("ok"); }
@@ -260,38 +260,38 @@ class HelperTest {
 	}
 	defer func() { _ = os.Chdir(originalWorkDir) }()
 
-	// ja add --test group:artifact:version writes [test.maven] and [[test_maven]].
+	// moka add --test group:artifact:version writes [test.maven] and [[test_maven]].
 	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "add", "--test", "com.example:test-helper:1.0.0")
 	if exitCode != 0 || !strings.Contains(stdout, "added test com.example:test-helper:1.0.0") {
-		t.Fatalf("ja add --test maven failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("moka add --test maven failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 
-	manifestBytes, err := os.ReadFile(filepath.Join(appDir, "ja.toml"))
+	manifestBytes, err := os.ReadFile(filepath.Join(appDir, "moka.toml"))
 	if err != nil || !strings.Contains(string(manifestBytes), "[test.maven]") {
-		t.Fatalf("expected [test.maven] in ja.toml, err=%v content=%s", err, string(manifestBytes))
+		t.Fatalf("expected [test.maven] in moka.toml, err=%v content=%s", err, string(manifestBytes))
 	}
-	lockBytes, err := os.ReadFile(filepath.Join(appDir, "ja.lock"))
+	lockBytes, err := os.ReadFile(filepath.Join(appDir, "moka.lock"))
 	if err != nil || !strings.Contains(string(lockBytes), "[[test_maven]]") {
-		t.Fatalf("expected [[test_maven]] in ja.lock, err=%v content=%s", err, string(lockBytes))
+		t.Fatalf("expected [[test_maven]] in moka.lock, err=%v content=%s", err, string(lockBytes))
 	}
 
-	// ja test compiles and passes using [test.maven].
+	// moka test compiles and passes using [test.maven].
 	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "test", "--no-daemon")
 	if exitCode != 0 || !strings.Contains(stdout, "PASS app.HelperTest#testUsesTestMaven") {
-		t.Fatalf("ja test with test.maven failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("moka test with test.maven failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 
-	// ja deps lists test-maven.
+	// moka deps lists test-maven.
 	exitCode, depsOut, stderr := execCLI(t, cacheDir, "", "deps")
 	if exitCode != 0 || !strings.Contains(depsOut, "test-maven") {
-		t.Fatalf("expected test-maven in ja deps: code=%d out=%q err=%q", exitCode, depsOut, stderr)
+		t.Fatalf("expected test-maven in moka deps: code=%d out=%q err=%q", exitCode, depsOut, stderr)
 	}
 
-	// ja build fat JAR must NOT include test-maven classes.
+	// moka build fat JAR must NOT include test-maven classes.
 	fatJar := filepath.Join(appDir, "app.jar")
 	exitCode, _, stderr = execCLI(t, cacheDir, "", "build", "--no-daemon", "-o", fatJar)
 	if exitCode != 0 {
-		t.Fatalf("ja build failed: code=%d err=%q", exitCode, stderr)
+		t.Fatalf("moka build failed: code=%d err=%q", exitCode, stderr)
 	}
 	jarReader, err := zip.OpenReader(fatJar)
 	if err != nil {
@@ -307,9 +307,9 @@ class HelperTest {
 	// Adding junit-jupiter-api auto-resolves junit-jupiter-engine and junit-platform-launcher into [[test_maven]].
 	exitCode, _, stderr = execCLI(t, cacheDir, "", "add", "--test", "org.junit.jupiter:junit-jupiter-api:5.11.4")
 	if exitCode != 0 {
-		t.Fatalf("ja add --test junit-jupiter-api failed: code=%d err=%q", exitCode, stderr)
+		t.Fatalf("moka add --test junit-jupiter-api failed: code=%d err=%q", exitCode, stderr)
 	}
-	lockBytes, err = os.ReadFile(filepath.Join(appDir, "ja.lock"))
+	lockBytes, err = os.ReadFile(filepath.Join(appDir, "moka.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ class HelperTest {
 		"org.junit.platform:junit-platform-launcher:1.11.4",
 	} {
 		if !strings.Contains(lockText, expected) {
-			t.Fatalf("expected companion %q in ja.lock:\n%s", expected, lockText)
+			t.Fatalf("expected companion %q in moka.lock:\n%s", expected, lockText)
 		}
 	}
 }

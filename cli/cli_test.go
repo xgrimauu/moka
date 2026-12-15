@@ -12,7 +12,7 @@ import (
 
 func execCLI(t *testing.T, cacheDir string, stdin string, args ...string) (int, string, string) {
 	t.Helper()
-	t.Setenv("JA_CACHE_DIR", cacheDir)
+	t.Setenv("MOKA_CACHE_DIR", cacheDir)
 	t.Cleanup(func() {
 		if jdk, err := detectJDK(cacheDir); err == nil {
 			_, _ = stopDaemon(jdk, cacheDir)
@@ -43,7 +43,7 @@ func TestCLIRunArgsStdinExitCodeAndCaching(t *testing.T) {
 public class Echo {
     public static void main(String[] args) throws Exception {
         String in = new String(System.in.readAllBytes()).trim();
-        System.out.println("in=" + in + " args=" + String.join(",", args) + " prop=" + System.getProperty("ja.k", ""));
+        System.out.println("in=" + in + " args=" + String.join(",", args) + " prop=" + System.getProperty("moka.k", ""));
         if (args.length > 0 && args[0].equals("--fail")) {
             System.exit(42);
         }
@@ -52,15 +52,15 @@ public class Echo {
 `
 	file := writeJavaFile(t, workDir, "dir with spaces/Echo.java", source)
 
-	// Flags after filename must go to Echo.main, NOT ja.
-	exitCode, stdout, stderr := execCLI(t, cacheDir, "hello-stdin\n", "run", "--timing", "--jvm-arg", "-Dja.k=val", file, "--flag", "123")
+	// Flags after filename must go to Echo.main, NOT moka.
+	exitCode, stdout, stderr := execCLI(t, cacheDir, "hello-stdin\n", "run", "--timing", "--jvm-arg", "-Dmoka.k=val", file, "--flag", "123")
 	if exitCode != 0 {
 		t.Fatalf("expected exit 0, got %d; stderr=%s", exitCode, stderr)
 	}
 	if strings.TrimSpace(stdout) != "in=hello-stdin args=--flag,123 prop=val" {
 		t.Fatalf("unexpected stdout: %q", stdout)
 	}
-	if !strings.Contains(stderr, "ja: compile") {
+	if !strings.Contains(stderr, "moka: compile") {
 		t.Fatalf("expected timing line on stderr, got %q", stderr)
 	}
 
@@ -191,7 +191,7 @@ public class Greeter {
 	jarPath := filepath.Join(workDir, "out", "greeter.jar")
 	exitCode, _, stderr := execCLI(t, cacheDir, "", "build", file, "-o", jarPath, "--timing")
 	if exitCode != 0 {
-		t.Fatalf("ja build jar failed: code=%d err=%s", exitCode, stderr)
+		t.Fatalf("moka build jar failed: code=%d err=%s", exitCode, stderr)
 	}
 
 	// Verify JAR executes via java -jar.
@@ -222,7 +222,7 @@ public class Greeter {
 	classesOut := filepath.Join(workDir, "raw-classes")
 	exitCode, _, stderr = execCLI(t, cacheDir, "", "build", "-o", classesOut, file)
 	if exitCode != 0 {
-		t.Fatalf("ja build classes dir failed: %s", stderr)
+		t.Fatalf("moka build classes dir failed: %s", stderr)
 	}
 	if _, err := os.Stat(filepath.Join(classesOut, "com", "acme", "Greeter.class")); err != nil {
 		t.Fatalf("expected com/acme/Greeter.class: %v", err)
@@ -278,12 +278,12 @@ func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 	}
 
 	exitCode, stdout, _ = execCLI(t, cacheDir, "", "version")
-	if exitCode != 0 || !strings.Contains(stdout, "ja "+jaVersion) {
+	if exitCode != 0 || !strings.Contains(stdout, "moka "+mokaVersion) {
 		t.Fatalf("unexpected version output: code=%d out=%q", exitCode, stdout)
 	}
 
 	exitCode, stdout, _ = execCLI(t, cacheDir, "", "help")
-	if exitCode != 0 || !strings.Contains(stdout, "ja run") {
+	if exitCode != 0 || !strings.Contains(stdout, "moka run") {
 		t.Fatalf("unexpected help output: code=%d out=%q", exitCode, stdout)
 	}
 
@@ -305,7 +305,7 @@ func TestCLIBuildDefaultOutputReleaseAndUTF8(t *testing.T) {
 `
 	file := writeJavaFile(t, workDir, "src/Utf8App.java", source)
 
-	// Run default ja build from workDir -> writes ./Utf8App.jar.
+	// Run default moka build from workDir -> writes ./Utf8App.jar.
 	originalWorkDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +342,7 @@ func TestCLIBuildDefaultOutputReleaseAndUTF8(t *testing.T) {
 		t.Fatalf("expected Java 17 major version 61, got %d", info.MajorVersion)
 	}
 
-	// Verify UTF-8 output via ja run.
+	// Verify UTF-8 output via moka run.
 	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "run", "--release", "17", file)
 	if exitCode != 0 || strings.TrimSpace(stdout) != "hola España" {
 		t.Fatalf("unexpected UTF-8 output: code=%d out=%q err=%q", exitCode, stdout, stderr)
@@ -416,7 +416,7 @@ public class Greeter {
 		t.Fatalf("java -jar failed: err=%v out=%q", err, jarOutput)
 	}
 
-	// Bare `ja run` and `ja run -- --arg` from inside project directory default to ".".
+	// Bare `moka run` and `moka run -- --arg` from inside project directory default to ".".
 	originalWorkDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -428,12 +428,12 @@ public class Greeter {
 
 	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "run")
 	if exitCode != 0 || strings.TrimSpace(stdout) != "hola world" {
-		t.Fatalf("bare ja run failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("bare moka run failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 
 	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "run", "--", "--flag")
 	if exitCode != 0 || strings.TrimSpace(stdout) != "hola --flag" {
-		t.Fatalf("ja run -- --flag failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+		t.Fatalf("moka run -- --flag failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 }
 
@@ -441,7 +441,7 @@ func TestNestedOutBuildTargetPackagesCompiled(t *testing.T) {
 	cacheDir := t.TempDir()
 	projectDir := t.TempDir()
 
-	writeJavaFile(t, projectDir, "ja.toml", "name = \"hex\"\njava = 21\nmain = \"app.Main\"\n")
+	writeJavaFile(t, projectDir, "moka.toml", "name = \"hex\"\njava = 21\nmain = \"app.Main\"\n")
 	writeJavaFile(t, projectDir, "src/main/app/adapters/out/Repo.java", `package app.adapters.out;
 public class Repo { public static String name() { return "out"; } }
 `)

@@ -1,52 +1,52 @@
-# Writing Java for `ja` as a coding agent
+# Writing Java for `moka` as a coding agent
 
-Most public Java repositories use Gradle or Maven, Spring Boot, Lombok, Hibernate, and Mockito. Coding agents inherit those defaults from training data and apply them even when a project uses `ja`.
+Most public Java repositories use Gradle or Maven, Spring Boot, Lombok, Hibernate, and Mockito. Coding agents inherit those defaults from training data and apply them even when a project uses `moka`.
 
-This guide overrides those reflexes so you write fast, idiomatic Java 25 code for `ja` repositories without pulling in legacy enterprise boilerplate.
+This guide overrides those reflexes so you write fast, idiomatic Java 25 code for `moka` repositories without pulling in legacy enterprise boilerplate.
 
-## Installing `ja`
+## Installing `moka`
 
-If `ja` is not on `PATH` on a macOS or Linux machine with JDK 17 or newer, install the prebuilt static binary:
+If `moka` is not on `PATH` on a macOS or Linux machine with JDK 17 or newer, install the prebuilt static binary:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xgrimauu/ja/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-## First rules when entering a `ja` repository
+## First rules when entering a `moka` repository
 
-1. Read `ja.toml` first. It tells you the Java release, main class, dependencies, test dependencies, annotation processors, and lint rules.
+1. Read `moka.toml` first. It tells you the Java release, main class, dependencies, test dependencies, annotation processors, and lint rules.
 2. Never create `build.gradle`, `build.gradle.kts`, `settings.gradle`, `pom.xml`, or `gradlew`.
 3. Never create `src/main/java/com/org/project/` directories. Packages start directly under `src/main/` and `src/test/`.
-4. Never add `org.projectlombok:lombok`. `ja` rejects Lombok explicitly. Use Java records, explicit constructors, and standard JSR-269 processors only when earned.
-5. Never edit `ja.lock` by hand. Run `ja add` or `ja sync` instead.
-6. Never invoke `javac` directly for project builds. Use `ja run`, `ja build`, `ja test`, and `ja lint`.
+4. Never add `org.projectlombok:lombok`. `moka` rejects Lombok explicitly. Use Java records, explicit constructors, and standard JSR-269 processors only when earned.
+5. Never edit `moka.lock` by hand. Run `moka add` or `moka sync` instead.
+6. Never invoke `javac` directly for project builds. Use `moka run`, `moka build`, `moka test`, and `moka lint`.
 
 ## Default Java reflexes to override
 
-| Default Java reflex | Idiomatic `ja` alternative |
+| Default Java reflex | Idiomatic `moka` alternative |
 | --- | --- |
-| `src/main/java/com/company/app/Order.java` | `src/main/orders/Order.java` with `org = "com.company"` in `ja.toml` |
+| `src/main/java/com/company/app/Order.java` | `src/main/orders/Order.java` with `org = "com.company"` in `moka.toml` |
 | `@SpringBootApplication` and classpath scanning | Plain `public static void main` that wires constructors top to bottom |
 | `@Service`, `@Repository`, `@Component`, `@Autowired`, `@Bean` | Plain classes with constructor arguments and explicit instantiation in `main` |
 | `OrderService` interface with one `OrderServiceImpl` | Concrete `OrderService` class; add an interface only with a second implementation |
 | `AbstractBaseController`, `*Handler`, `*Strategy`, `*Factory` | Plain top-to-bottom methods, records, and sealed interfaces with `switch` |
 | Lombok `@Data`, `@Value`, `@Builder`, `@RequiredArgsConstructor`, `@Slf4j` | Java 25 `record`, explicit constructor, and `LoggerFactory.getLogger` or `System.err` |
-| `@RestController`, `@GetMapping`, `@RequestBody` | `ja-web` domain controllers returning immutable `Routes` via `Routes.of` |
-| Mixing routes, auth, error mapping, and server setup in one class | Domain controllers return `Routes`; `main` owns `ServerConfig`, `Middleware`, `ErrorPolicy`, and `JaServer.start` |
+| `@RestController`, `@GetMapping`, `@RequestBody` | `moka-web` domain controllers returning immutable `Routes` via `Routes.of` |
+| Mixing routes, auth, error mapping, and server setup in one class | Domain controllers return `Routes`; `main` owns `ServerConfig`, `Middleware`, `ErrorPolicy`, and `MokaServer.start` |
 | `@Valid` with `jakarta.validation` and Hibernate Validator | Plain validator methods throwing `BadRequestException` or compact record constructors |
 | `@FeignClient` or `RestTemplate` | `java.net.http.HttpClient` inside a plain client class |
 | `@Scheduled` | `ScheduledThreadPoolExecutor` with daemon platform or virtual threads |
 | Spring Data Mongo or JPA repositories | Direct `MongoDatabase` or JDBC queries with explicit mapping |
 | JUnit 5, Mockito, and `@SpringBootTest` for simple unit tests | Stage 1 zero-dependency `void test*()` methods with `assert` and in-memory `HttpApp.handle` |
-| ArchUnit with JUnit 5 | [ja-arch](https://github.com/xgrimauu/ja-arch) in plain `void test*()` methods |
+| ArchUnit with JUnit 5 | [moka-arch](https://github.com/xgrimauu/moka-arch) in plain `void test*()` methods |
 
 ## Standard project layout
 
 ```text
 orders-api/
-  ja.toml
-  ja.lock
+  moka.toml
+  moka.lock
   src/
     main/
       Main.java
@@ -65,7 +65,7 @@ orders-api/
         test.properties
 ```
 
-A typical `ja.toml` stays under 20 lines:
+A typical `moka.toml` stays under 20 lines:
 
 ```toml
 org = "com.example"
@@ -74,10 +74,10 @@ java = 25
 main = "Main"
 
 [dependencies]
-ja-web = "github.com/xgrimauu/ja-web@v0.1.0"
+moka-web = "github.com/xgrimauu/moka-web@v0.1.0"
 
 [test.dependencies]
-ja-arch = "github.com/xgrimauu/ja-arch@v0.1.0"
+moka-arch = "github.com/xgrimauu/moka-arch@v0.1.0"
 
 [lint]
 unused-import = "error"
@@ -87,9 +87,9 @@ rawtypes = "error"
 
 Add `[test.maven]` with `"org.junit.jupiter:junit-jupiter" = "5.11.4"` only when migrating an existing JUnit 5 suite or when you genuinely need JUnit features like `@ParameterizedTest` or existing JUnit extensions.
 
-## Canonical `ja-web` and wiring pattern
+## Canonical `moka-web` and wiring pattern
 
-Keep domain controllers focused on HTTP extraction and calling domain services. Never import `JaServer`, `ServerConfig`, `ErrorPolicy`, or authentication middleware inside a domain controller.
+Keep domain controllers focused on HTTP extraction and calling domain services. Never import `MokaServer`, `ServerConfig`, `ErrorPolicy`, or authentication middleware inside a domain controller.
 
 ```java
 // src/main/orders/OrderController.java
@@ -144,7 +144,7 @@ import orders.OrderController;
 import orders.OrderService;
 import web.BadRequestException;
 import web.ErrorPolicy;
-import web.JaServer;
+import web.MokaServer;
 import web.Response;
 import web.Router;
 import web.Routes;
@@ -162,7 +162,7 @@ public final class Main {
 
         ErrorPolicy errors = (request, error) -> switch (error) {
             case BadRequestException bad -> Response.problem(400, "Bad Request", bad.getMessage());
-            default -> null; // falls back to ja-web defaults including 413 and 500
+            default -> null; // falls back to moka-web defaults including 413 and 500
         };
 
         ServerConfig config = ServerConfig.defaults(jsonCodec)
@@ -175,7 +175,7 @@ public final class Main {
             orderController.routes().with(dealerAuthMiddleware)
         );
 
-        JaServer server = JaServer.start(config, router);
+        MokaServer server = MokaServer.start(config, router);
         Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "shutdown"));
     }
 }
@@ -183,7 +183,7 @@ public final class Main {
 
 ## Canonical testing pattern
 
-Start with zero-dependency Stage 1 `void test*()` methods in `src/test`. `ja test` always enables `-ea`, runs without reflection, and executes cached suites in roughly 40 milliseconds.
+Start with zero-dependency Stage 1 `void test*()` methods in `src/test`. `moka test` always enables `-ea`, runs without reflection, and executes cached suites in roughly 40 milliseconds.
 
 Test HTTP routes directly through `HttpApp.handle(Request)` with no listening socket and no mocking framework:
 
@@ -213,7 +213,7 @@ class OrderControllerTest {
 }
 ```
 
-Use [ja-arch](https://github.com/xgrimauu/ja-arch) in `src/test` to enforce package boundaries and prevent controllers from leaking domain types in responses:
+Use [moka-arch](https://github.com/xgrimauu/moka-arch) in `src/test` to enforce package boundaries and prevent controllers from leaking domain types in responses:
 
 ```java
 // src/test/orders/ArchitectureTest.java
@@ -240,18 +240,18 @@ Prefer `--json` and scoped flags to keep context small and parse results determi
 
 ```sh
 # Check dependencies and inspect which ones use java.lang.reflect
-ja deps --json
+moka deps --json
 
 # Lint only the file you edited, or lint the whole project strictly
-ja lint --file src/main/orders/OrderController.java --json
-ja lint --strict --json
+moka lint --file src/main/orders/OrderController.java --json
+moka lint --strict --json
 
 # Run one targeted test during iteration, then run the full suite
-ja test --filter OrderControllerTest#testCreateOrderRejectsBlankSku --json
-ja test --json --timing
+moka test --filter OrderControllerTest#testCreateOrderRejectsBlankSku --json
+moka test --json --timing
 
 # Build the final executable fat JAR
-ja build --timing
+moka build --timing
 ```
 
 ## Checklist before finishing a change
@@ -259,6 +259,6 @@ ja build --timing
 1. Are all source files directly under `src/main/` and `src/test/` without `src/main/java/com/...` nesting?
 2. Is every dependency wired explicitly through constructors rather than annotations or reflection?
 3. Did you avoid single-implementation interfaces, Lombok, and unused wrapper classes?
-4. Do `ja lint --strict` and `ja test` pass with zero warnings and zero failures?
+4. Do `moka lint --strict` and `moka test` pass with zero warnings and zero failures?
 5. Are test-only libraries placed in `[test.dependencies]` or `[test.maven]` so they stay out of production fat JARs?
-6. Did you run `ja deps` to confirm no unexpected reflective dependency entered `[maven]`?
+6. Did you run `moka deps` to confirm no unexpected reflective dependency entered `[maven]`?

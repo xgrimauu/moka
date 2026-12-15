@@ -9,7 +9,7 @@ import javax.tools.ToolProvider;
 class LintRunnerTest {
 
     void testUnusedDuplicateAndJavadocImports() throws Exception {
-        Path tempDir = Files.createTempDirectory("ja-worker-lint-");
+        Path tempDir = Files.createTempDirectory("moka-worker-lint-");
         try {
             Path sourceFile = tempDir.resolve("Main.java");
             Files.writeString(sourceFile, """
@@ -49,7 +49,7 @@ class LintRunnerTest {
     }
 
     void testWildcardAndJavacXlintWarnings() throws Exception {
-        Path tempDir = Files.createTempDirectory("ja-worker-wild-");
+        Path tempDir = Files.createTempDirectory("moka-worker-wild-");
         try {
             Path sourceFile = tempDir.resolve("Wild.java");
             Files.writeString(sourceFile, """

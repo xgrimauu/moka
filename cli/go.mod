@@ -1,4 +1,4 @@
-module ja
+module moka
 
 go 1.24
 

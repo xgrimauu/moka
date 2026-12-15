@@ -99,7 +99,7 @@ func collectTokens(entries []DepInfo) []string {
 
 func checkProcessorSupported(coord mavenCoord) error {
 	if strings.EqualFold(coord.Group, "org.projectlombok") && strings.EqualFold(coord.Artifact, "lombok") {
-		return fmt.Errorf("org.projectlombok:lombok mutates javac internals and is unsupported in ja; use standard JSR-269 processors or Java records")
+		return fmt.Errorf("org.projectlombok:lombok mutates javac internals and is unsupported in moka; use standard JSR-269 processors or Java records")
 	}
 	return nil
 }
@@ -582,7 +582,7 @@ func resolveSourceDepMap(
 		}
 		locked, ok := lockedGitByRepo[normalizeGitRepoKey(gitSpec.URL)]
 		if !ok {
-			return nil, nil, fmt.Errorf("git dependency %s (%s) missing from ja.lock; run `ja sync`", name, spec)
+			return nil, nil, fmt.Errorf("git dependency %s (%s) missing from moka.lock; run `moka sync`", name, spec)
 		}
 		gitDir := gitCachedSourceDir(cacheDir, locked.Commit)
 		info, err := compileDepDir(name, gitKind, gitSpec.URL+"@"+locked.Ref, gitDir, stack, addEntry)
@@ -718,7 +718,7 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		return nil, err
 	}
 
-	// Iteratively fetch selected Git repos and discover any transitive Git/Maven deps in their ja.toml.
+	// Iteratively fetch selected Git repos and discover any transitive Git/Maven deps in their moka.toml.
 	fetchPendingGit := func(selected map[string]gitReq, fetched map[string]LockedGit, isTest bool) (bool, error) {
 		progressed := false
 		for _, repoKey := range slices.Sorted(maps.Keys(selected)) {
