@@ -1,10 +1,12 @@
 # moka
 
-Java is a great language buried under twenty years of build and framework cargo cult.
+Java is a great language buried under twenty years of build and framework cargo cult. 
 
-Modern OpenJDK starts in tens of milliseconds, compiles hot code fast, and ships records, pattern matching, virtual threads, and a strong standard library. What slows Java down is everything stacked on top of it. Five empty folders before your first source file, imperative Groovy build scripts, half-gigabyte build daemons, and reflection containers that scan the whole classpath at boot all hide how fast plain Java already is.
+Lets change that.
 
-`moka` is a different way to work with Java. You get the edit, compile, test, and run loop of Go or C while writing standard Java on OpenJDK.
+`moka` is a different way to work with Java. You get the edit, compile, test, and run loop of Go or C while writing standard Java. 
+
+Agents benefit the most on fast feedback loops. 
 
 ## What to expect
 
