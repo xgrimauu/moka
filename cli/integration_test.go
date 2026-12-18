@@ -139,7 +139,7 @@ func TestIntegrationInitBuildRunExecutableFatJar(t *testing.T) {
 	}
 	chdirTemp(t, projectDir)
 
-	code, stdout, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "demo")
+	code, stdout, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "--name", "demo")
 	if code != 0 || !strings.Contains(stdout, "initialized demo") {
 		t.Fatalf("moka init failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
@@ -612,7 +612,7 @@ public class ImplB implements Spi {
 	}
 	chdirTemp(t, appDir)
 
-	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "spidemo"); code != 0 {
+	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "--name", "spidemo"); code != 0 {
 		t.Fatalf("moka init failed: %s", stderr)
 	}
 	code, out, stderr := execCLI(t, cacheDir, "", "add", "com.example:demo-starter:1.0.0")
@@ -751,7 +751,7 @@ public final class ValueProcessor extends AbstractProcessor {
 	}
 
 	chdirTemp(t, appDir)
-	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "aptproj"); code != 0 {
+	if code, _, stderr := execCLI(t, cacheDir, "", "init", "--org", "com.example", "--name", "aptproj"); code != 0 {
 		t.Fatalf("moka init failed: %s", stderr)
 	}
 

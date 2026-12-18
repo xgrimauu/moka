@@ -51,7 +51,7 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 
 ## Quick start
 
-Install the latest prebuilt binary on macOS or Linux with no Go toolchain required. Only JDK 17 or newer is needed at runtime, or JDK 25 when using `moka-arch` or `moka-web`:
+Install the latest prebuilt binary on macOS or Linux. Builds require JDK 25:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/main/install.sh | sh
@@ -63,7 +63,7 @@ The installer detects your OS and CPU architecture, verifies the SHA-256 checksu
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-To build and install from source instead, install Go 1.24 or newer and JDK 17 or newer:
+To build and install from source instead, install Go 1.24 or newer and JDK 25:
 
 ```sh
 git clone https://github.com/xgrimauu/moka.git
@@ -76,10 +76,14 @@ make install
 Create a project and run it:
 
 ```sh
-moka init --org com.example my-app
+moka new --org com.example my-app
 cd my-app
 moka run
 ```
+
+`moka new <path>` creates a new directory and refuses to overwrite an existing one. For an existing directory, run `moka init` inside it or `moka init <path>` from outside. Both commands keep the directory name as the project name unless you pass `--name`.
+
+**Migrating from 0.3.0:** the positional argument to `init` is now a directory. To name the project in the current directory, use `moka init --name my-app`.
 
 You can also run a single `.java` file with no manifest at all:
 
@@ -123,7 +127,7 @@ moka-json = "../moka-json"
 
 # Test-only source dependencies: excluded from moka run, moka lint, and fat JARs
 [test.dependencies]
-moka-arch = "github.com/xgrimauu/moka-arch@v0.1.0"
+moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
 
 # Test-only Maven JARs: excluded from moka run, moka lint, and fat JARs
 [test.maven]
@@ -196,9 +200,10 @@ Measured locally on Temurin JDK 25.0.2 against a private MongoDB HTTP service no
 Manage projects and dependencies:
 
 ```sh
-moka init --org com.example my-app
+moka new --org com.example my-app
+cd my-app
 moka add ../my-lib
-moka add --test github.com/xgrimauu/moka-arch@v0.1.0
+moka add --test github.com/xgrimauu/moka-arch@v0.2.0
 moka add com.google.code.gson:gson:2.11.0
 moka add --processor org.mapstruct:mapstruct-processor:1.6.3
 moka deps
@@ -262,7 +267,7 @@ The plan is to grow a small set of explicit, reflection-free Java libraries dist
 
 ## Requirements and environment
 
-`moka` requires JDK 17 or newer on `PATH`, `JAVA_HOME`, or `MOKA_JAVA_HOME`, plus Go to build from source.
+`moka` requires JDK 25. Check the selected JDK with `moka version`. On macOS, use `export MOKA_JAVA_HOME=$(/usr/libexec/java_home -v 25)` to select it for Moka alone. Both `new` and `init` default to `java = 25`. Use `--java` to target an older Java release with the JDK 25 compiler.
 
 - `MOKA_JAVA_HOME` overrides `JAVA_HOME` and `PATH` for JDK discovery.
 - `MOKA_CACHE_DIR` overrides the cache directory.

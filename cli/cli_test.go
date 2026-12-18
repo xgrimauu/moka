@@ -35,6 +35,131 @@ func writeJavaFile(t *testing.T, dir, name, content string) string {
 	return filePath
 }
 
+func TestCLINewQuickstart(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Chdir(t.TempDir())
+	if code, _, stderr := execCLI(t, cacheDir, "", "new", "--org", "com.example", "apps/my-app"); code != 0 {
+		t.Fatalf("new: %s", stderr)
+	}
+	t.Chdir("apps/my-app")
+	m, ok, err := loadManifest(".")
+	if err != nil || !ok || m.Name != "my-app" || m.Org != "com.example" || m.Java != 25 || m.Main != "Main" || !isExistingDir("src/test") {
+		t.Fatalf("unexpected project: manifest=%+v err=%v", m, err)
+	}
+	if code, out, stderr := execCLI(t, cacheDir, "", "run"); code != 0 || strings.TrimSpace(out) != "Hello from my-app!" {
+		t.Fatalf("run: code=%d out=%q err=%q", code, out, stderr)
+	}
+}
+
+func TestCLIBuildRequiresJDK25(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Chdir(t.TempDir())
+	writeJavaFile(t, ".", "src/test/ExampleTest.java", "class ExampleTest { void testExample() {} }")
+	home := t.TempDir()
+	t.Setenv("MOKA_JAVA_HOME", home)
+	if err := os.Mkdir(filepath.Join(home, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"java", "javac"} {
+		if err := os.WriteFile(filepath.Join(home, "bin", tool), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, version := range []string{"21.0.2", "26.0.1"} {
+		writeJavaFile(t, home, "release", `JAVA_VERSION="`+version+`"`)
+		for _, command := range []string{"build", "run", "lint", "test"} {
+			code, _, stderr := execCLI(t, cacheDir, "", command)
+			if code != 1 || !strings.Contains(stderr, "JDK 25 required, found "+version) || !strings.Contains(stderr, "MOKA_JAVA_HOME") {
+				t.Errorf("%s on %s: code=%d stderr=%q", command, version, code, stderr)
+			}
+		}
+	}
+}
+
+func TestCLIInitExisting(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Chdir(t.TempDir())
+	const original = "public class Main {}\n"
+	main := writeJavaFile(t, "existing", "src/main/Main.java", original)
+	if code, _, stderr := execCLI(t, cacheDir, "", "init", "existing", "--java", "17"); code != 0 {
+		t.Fatalf("init: %s", stderr)
+	}
+	if data, err := os.ReadFile(main); err != nil || string(data) != original {
+		t.Fatalf("existing source changed: %q, %v", data, err)
+	}
+	if m, ok, err := loadManifest("existing"); err != nil || !ok || m.Name != "existing" || m.Java != 17 {
+		t.Fatalf("unexpected manifest: %+v, %v", m, err)
+	}
+	if code, _, stderr := execCLI(t, cacheDir, "", "init"); code != 0 {
+		t.Fatalf("init current directory: %s", stderr)
+	}
+	wd, _ := os.Getwd()
+	if m, ok, err := loadManifest("."); err != nil || !ok || m.Name != filepath.Base(wd) {
+		t.Fatalf("unexpected current directory manifest: %+v, %v", m, err)
+	}
+}
+
+func TestCLIProjectNameOverride(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Chdir(t.TempDir())
+	const name = `my "app"`
+	if err := os.Mkdir("init-dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"new", "init"} {
+		dir := command + "-dir"
+		if code, _, stderr := execCLI(t, cacheDir, "", command, "--java=17", dir, "--name", name, "--org", "com.example"); code != 0 {
+			t.Fatalf("%s: %s", command, stderr)
+		}
+		if m, ok, err := loadManifest(dir); err != nil || !ok || m.Name != name || m.Java != 17 || m.Org != "com.example" {
+			t.Fatalf("%s manifest: %+v, %v", command, m, err)
+		}
+		if code, out, stderr := execCLI(t, cacheDir, "", "run", dir); code != 0 || strings.TrimSpace(out) != `Hello from my "app"!` {
+			t.Fatalf("run %s: code=%d out=%q err=%q", dir, code, out, stderr)
+		}
+	}
+}
+
+func TestCLIProjectErrors(t *testing.T) {
+	cacheDir := t.TempDir()
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("empty", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := writeJavaFile(t, "existing", "moka.toml", "# keep me")
+	for _, tc := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"new"}, 2, "<path>"},
+		{[]string{"new", "a", "b"}, 2, "one path"},
+		{[]string{"init", "a", "b"}, 2, "one path"},
+		{[]string{"init", ""}, 2, "<path>"},
+		{[]string{"init", "--", "--name=missing"}, 1, "does not exist"},
+		{[]string{"init", "empty", "--name"}, 2, "name"},
+		{[]string{"new", "empty"}, 1, "already exists"},
+		{[]string{"new", "existing"}, 1, "already exists"},
+		{[]string{"init", "existing"}, 1, "moka.toml already exists"},
+		{[]string{"init", "missing"}, 1, "moka new"},
+		{[]string{"init", manifest}, 1, "not a directory"},
+		{[]string{"new", "missing", "--name", "../escape"}, 2, "invalid project name"},
+		{[]string{"init", "empty", "--name", `a\b`}, 2, "invalid project name"},
+	} {
+		if code, _, stderr := execCLI(t, cacheDir, "", tc.args...); code != tc.code || !strings.Contains(stderr, tc.want) {
+			t.Errorf("%q: code=%d stderr=%q, want %d and %q", tc.args, code, stderr, tc.code, tc.want)
+		}
+	}
+	if data, err := os.ReadFile(manifest); err != nil || string(data) != "# keep me" {
+		t.Fatalf("manifest changed: %q, %v", data, err)
+	}
+	for _, path := range []string{"moka.toml", "missing", "empty/moka.toml", "existing/src"} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("unexpected %s after failure: %v", path, err)
+		}
+	}
+}
+
 func TestCLIRunArgsStdinExitCodeAndCaching(t *testing.T) {
 	cacheDir := t.TempDir()
 	workDir := t.TempDir()

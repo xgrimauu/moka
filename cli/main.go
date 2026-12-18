@@ -19,9 +19,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var mokaVersion = "0.3.0"
+
+const requiredJDK = 25
 
 type stringSliceFlag []string
 
@@ -50,8 +54,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdTest(args[1:], stdin, stdout, stderr)
 	case "lint":
 		return cmdLint(args[1:], stdout, stderr)
-	case "init":
-		return cmdInit(args[1:], stdout, stderr)
+	case "new", "init":
+		return cmdProject(args[0], args[1:], stdout, stderr)
 	case "add":
 		return cmdAdd(args[1:], stdout, stderr)
 	case "sync":
@@ -82,7 +86,8 @@ Usage:
   moka build [flags] [file.java|dir]
   moka test [flags] [dir]
   moka lint [flags] [dir]
-  moka init [flags] [name]
+  moka new [flags] <path>   Create a project in a new directory
+  moka init [flags] [path]  Initialize an existing directory (default: current)
   moka add [--processor|--test] [--name <alias>] <path|repo@ref|group:artifact:version>
   moka sync
   moka deps [--json]
@@ -126,6 +131,11 @@ Flags for lint:
   --enable-preview    Enable preview Java language features
   --no-daemon         Run javac directly instead of persistent worker
   --timing            Print lint timing to stderr
+
+Flags for new and init:
+  --name <name>       Project name (default: directory name)
+  --org <org>         Organization identifier (e.g. com.example)
+  --java <ver>        Target Java release (default: 25; builds require JDK 25)
 `)
 }
 
@@ -136,7 +146,10 @@ func resolveToolchain() (string, JDK, error) {
 	}
 	jdk, err := detectJDK(cacheDir)
 	if err != nil {
-		return "", JDK{}, err
+		return "", JDK{}, fmt.Errorf("JDK %d required; set MOKA_JAVA_HOME to a JDK %d installation: %w", requiredJDK, requiredJDK, err)
+	}
+	if jdk.MajorVersion != requiredJDK {
+		return "", JDK{}, fmt.Errorf("JDK %d required, found %s at %s; set MOKA_JAVA_HOME to a JDK %d installation", requiredJDK, jdk.Version, jdk.Home, requiredJDK)
 	}
 	return cacheDir, jdk, nil
 }
@@ -181,12 +194,16 @@ func reorderFlags(args []string, valueFlags ...string) []string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			flags = append(flags, arg)
 			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && takesValue[arg] && i+1 < len(args) {
+			if takesValue[arg] {
+				if i+1 == len(args) {
+					return flags // Let flag.Parse report the missing value, not consume a positional argument.
+				}
 				i++
 				flags = append(flags, args[i])
 			}
@@ -501,86 +518,131 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdInit(args []string, stdout, stderr io.Writer) int {
-	flagSet := flag.NewFlagSet("init", flag.ContinueOnError)
+func cmdProject(command string, args []string, stdout, stderr io.Writer) int {
+	flagSet := flag.NewFlagSet(command, flag.ContinueOnError)
 	flagSet.SetOutput(stderr)
-
-	var org string
-	var javaVersion int
-	flagSet.StringVar(&org, "org", "", "organization identifier (e.g. com.xavi)")
-	flagSet.IntVar(&javaVersion, "java", 0, "target Java major version")
-
-	if err := flagSet.Parse(args); err != nil {
+	flagSet.Usage = func() {
+		if command == "new" {
+			fmt.Fprintln(stderr, "Usage: moka new [flags] <path> (create a new directory)")
+		} else {
+			fmt.Fprintln(stderr, "Usage: moka init [flags] [path] (existing directory, default: current)")
+		}
+		flagSet.PrintDefaults()
+	}
+	manifest := Manifest{Main: "Main"}
+	flagSet.Func("name", "project name (default: directory name)", func(value string) error {
+		if value == "" {
+			return errors.New("project name cannot be empty")
+		}
+		manifest.Name = value
+		return nil
+	})
+	flagSet.StringVar(&manifest.Org, "org", "", "organization identifier (e.g. com.example)")
+	flagSet.IntVar(&manifest.Java, "java", requiredJDK, "target Java release")
+	if err := flagSet.Parse(reorderFlags(args, "name", "org", "java")); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
 
-	workingDir, err := os.Getwd()
+	if flagSet.NArg() > 1 {
+		fmt.Fprintf(stderr, "moka %s: expected at most one path; use --name to set the project name\n", command)
+		return 2
+	}
+	path := flagSet.Arg(0)
+	if command == "init" && flagSet.NArg() == 0 {
+		path = "."
+	}
+	if path == "" {
+		fmt.Fprintf(stderr, "moka %s: expected a non-empty <path>\n", command)
+		return 2
+	}
+	dir, err := filepath.Abs(path)
 	if err != nil {
-		fmt.Fprintf(stderr, "moka init: %v\n", err)
+		fmt.Fprintf(stderr, "moka %s: %v\n", command, err)
 		return 1
 	}
-
-	if _, exists, err := loadManifest(workingDir); err != nil {
-		fmt.Fprintf(stderr, "moka init: %v\n", err)
-		return 1
-	} else if exists {
-		fmt.Fprintln(stderr, "moka init: moka.toml already exists")
-		return 1
+	if manifest.Name == "" {
+		manifest.Name = filepath.Base(dir)
 	}
-
-	name := filepath.Base(workingDir)
-	if flagSet.NArg() == 1 {
-		name = flagSet.Arg(0)
-	} else if flagSet.NArg() > 1 {
-		fmt.Fprintln(stderr, "moka init: expected at most one project name")
+	name := manifest.Name
+	if strings.TrimSpace(name) == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) ||
+		!utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		fmt.Fprintf(stderr, "moka %s: invalid project name %q; use --name with a single filename\n", command, name)
+		return 2
+	}
+	if manifest.Java <= 0 || manifest.Java > requiredJDK {
+		fmt.Fprintf(stderr, "moka %s: --java must be a positive release no newer than %d\n", command, requiredJDK)
 		return 2
 	}
 
-	if javaVersion == 0 {
-		cacheDir, _ := resolveCacheDir()
-		if jdk, err := detectJDK(cacheDir); err == nil && jdk.MajorVersion > 0 {
-			javaVersion = jdk.MajorVersion
-		} else {
-			javaVersion = 21
-		}
-	}
-
-	manifest := &Manifest{
-		Org:  org,
-		Name: name,
-		Java: javaVersion,
-		Main: "Main",
-	}
-	if err := saveManifest(workingDir, manifest); err != nil {
-		fmt.Fprintf(stderr, "moka init: %v\n", err)
+	if err := initProject(dir, command == "new", &manifest); err != nil {
+		fmt.Fprintf(stderr, "moka %s: %v\n", command, err)
 		return 1
 	}
-
-	mainDir := filepath.Join(workingDir, "src", "main")
-	testDir := filepath.Join(workingDir, "src", "test")
-	if err := os.MkdirAll(mainDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "moka init: %v\n", err)
-		return 1
+	verb := "initialized"
+	if command == "new" {
+		verb = "created"
 	}
-	if err := os.MkdirAll(testDir, 0o755); err != nil {
-		fmt.Fprintf(stderr, "moka init: %v\n", err)
-		return 1
-	}
-
-	mainFile := filepath.Join(mainDir, "Main.java")
-	if _, err := os.Stat(mainFile); os.IsNotExist(err) {
-		starter := fmt.Sprintf("public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello from %s!\");\n    }\n}\n", name)
-		if err := os.WriteFile(mainFile, []byte(starter), 0o644); err != nil {
-			fmt.Fprintf(stderr, "moka init: %v\n", err)
-			return 1
-		}
-	}
-
-	fmt.Fprintf(stdout, "initialized %s (java %d)\n", name, javaVersion)
+	fmt.Fprintf(stdout, "%s %s (java %d) in %s\n", verb, name, manifest.Java, dir)
 	return 0
+}
+
+func initProject(dir string, create bool, manifest *Manifest) error {
+	if create {
+		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+			return err
+		}
+		if err := os.Mkdir(dir, 0o755); errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("destination %q already exists; use `moka init` for an existing directory", dir)
+		} else if err != nil {
+			return err
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("directory %q does not exist; use `moka new` to create it", dir)
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if _, err := root.Lstat(manifestFileName); err == nil {
+		return fmt.Errorf("moka.toml already exists in %q", dir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, path := range []string{"src", "src/main", "src/test"} {
+		if info, err := root.Stat(path); err == nil && info.IsDir() {
+			continue
+		}
+		if err := root.Mkdir(path, 0o755); err != nil {
+			return err
+		}
+	}
+	starter := fmt.Sprintf(`public class Main {
+    public static void main(String[] args) {
+        System.out.println(%s);
+    }
+}
+`, javaStringLiteral("Hello from "+manifest.Name+"!"))
+	if err := writeNewFile(root, "src/main/Main.java", starter); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return writeNewFile(root, manifestFileName, formatManifest(manifest))
+}
+
+func writeNewFile(root *os.Root, path, content string) error {
+	file, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := file.WriteString(content); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 func cmdAdd(args []string, stdout, stderr io.Writer) int {

@@ -102,7 +102,7 @@ func TestFlatSrcMainLayoutAndInit(t *testing.T) {
 	}
 	chdirTemp(t, projectDir)
 
-	code, out, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "flatapp")
+	code, out, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "--name", "flatapp")
 	if code != 0 || !strings.Contains(out, "initialized flatapp") {
 		t.Fatalf("moka init failed: code=%d out=%q err=%q", code, out, errOut)
 	}
@@ -165,7 +165,7 @@ public final class Json {
 `)
 
 	chdirTemp(t, appDir)
-	if code, _, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "app"); code != 0 {
+	if code, _, errOut := execCLI(t, cacheDir, "", "init", "--org", "com.xavi", "--name", "app"); code != 0 {
 		t.Fatalf("init app: %s", errOut)
 	}
 	if code, out, errOut := execCLI(t, cacheDir, "", "add", "../moka-json"); code != 0 {
@@ -486,7 +486,7 @@ public class ApiLib {
 	}
 	chdirTemp(t, appDir)
 
-	if code, _, errOut := execCLI(t, cacheDir, "", "init", "mvnapp"); code != 0 {
+	if code, _, errOut := execCLI(t, cacheDir, "", "init", "--name", "mvnapp"); code != 0 {
 		t.Fatalf("init: %s", errOut)
 	}
 	code, out, errOut := execCLI(t, cacheDir, "", "add", "com.test:api:2.0.0")
@@ -679,7 +679,7 @@ import javax.lang.model.element.*;
 import javax.tools.JavaFileObject;
 
 @SupportedAnnotationTypes("com.test.apt.GenGreeting")
-@SupportedSourceVersion(SourceVersion.RELEASE_21)
+@SupportedSourceVersion(SourceVersion.RELEASE_25)
 public final class GreetingProcessor extends AbstractProcessor {
     private boolean done;
 
@@ -757,7 +757,7 @@ public final class GreetingProcessor extends AbstractProcessor {
 	}
 	chdirTemp(t, appDir)
 
-	if code, _, errOut := execCLI(t, cacheDir, "", "init", "aptapp"); code != 0 {
+	if code, _, errOut := execCLI(t, cacheDir, "", "init", "--name", "aptapp"); code != 0 {
 		t.Fatalf("init: %s", errOut)
 	}
 

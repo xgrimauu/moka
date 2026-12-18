@@ -50,7 +50,7 @@ Use `[test.dependencies]` for libraries that should exist only during `moka test
 
 ```sh
 moka add --test ../moka-arch
-moka add --test github.com/xgrimauu/moka-arch@v0.1.0
+moka add --test github.com/xgrimauu/moka-arch@v0.2.0
 ```
 
 This adds the entry to `[test.dependencies]` in `moka.toml` and pins remote Git packages by commit and SHA-256 under `[[test_git]]` in `moka.lock`. Test-only dependencies never enter `src/main`, `moka run`, `moka lint`, or `moka build` fat JARs.

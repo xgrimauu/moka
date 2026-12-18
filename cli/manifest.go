@@ -146,6 +146,10 @@ func manifestLintLevel(manifest *Manifest, rule string) (level string, configure
 }
 
 func saveManifest(projectDir string, manifest *Manifest) error {
+	return writeFileAtomic(filepath.Join(projectDir, manifestFileName), []byte(formatManifest(manifest)))
+}
+
+func formatManifest(manifest *Manifest) string {
 	var builder strings.Builder
 	wroteTop := false
 	if manifest.Org != "" {
@@ -195,7 +199,7 @@ func saveManifest(projectDir string, manifest *Manifest) error {
 		}
 	}
 
-	return writeFileAtomic(filepath.Join(projectDir, manifestFileName), []byte(builder.String()))
+	return builder.String()
 }
 
 // upsertManifestEntry inserts or updates one key = value line under [section]

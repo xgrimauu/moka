@@ -6,7 +6,7 @@ This guide overrides those reflexes so you write fast, idiomatic Java 25 code fo
 
 ## Installing `moka`
 
-If `moka` is not on `PATH` on a macOS or Linux machine with JDK 17 or newer, install the prebuilt static binary:
+If `moka` is not on `PATH` on a macOS or Linux machine with JDK 25, install the prebuilt static binary:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/main/install.sh | sh
@@ -74,10 +74,10 @@ java = 25
 main = "Main"
 
 [dependencies]
-moka-web = "github.com/xgrimauu/moka-web@v0.1.0"
+moka-web = "github.com/xgrimauu/moka-web@v0.2.0"
 
 [test.dependencies]
-moka-arch = "github.com/xgrimauu/moka-arch@v0.1.0"
+moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
 
 [lint]
 unused-import = "error"
