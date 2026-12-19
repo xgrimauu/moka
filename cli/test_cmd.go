@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -21,8 +19,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
 	reordered := reorderFlags(args, "filter", "release", "jvm-arg")
 
-	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("test", stderr)
 
 	var compileOptions CompileOptions
 	var filter string
@@ -30,20 +27,17 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var showTiming bool
 	var jvmArgs stringSliceFlag
 
-	flagSet.StringVar(&filter, "filter", "", "run only tests matching substring (Class, method, or Class#method)")
+	flagSet.StringVar(&filter, "filter", "", "match a `substring` of Class, method, or Class#method")
 	flagSet.BoolVar(&asJSON, "json", false, "output test results as JSON")
-	flagSet.StringVar(&compileOptions.Release, "release", "", "target Java release")
+	flagSet.StringVar(&compileOptions.Release, "release", "", "target Java release `version`")
 	flagSet.BoolVar(&compileOptions.EnablePreview, "enable-preview", false, "enable preview features")
-	flagSet.Var(&jvmArgs, "jvm-arg", "extra JVM argument")
+	flagSet.Var(&jvmArgs, "jvm-arg", "extra JVM `argument` (repeatable)")
 	flagSet.BoolVar(&compileOptions.NoCache, "no-cache", false, "bypass build cache")
 	flagSet.BoolVar(&compileOptions.NoDaemon, "no-daemon", false, "disable persistent compiler worker")
 	flagSet.BoolVar(&showTiming, "timing", false, "print timings")
 
 	if err := flagSet.Parse(reordered); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 
 	positionalArgs := flagSet.Args()

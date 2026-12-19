@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ import (
 	"unicode/utf8"
 )
 
-var mokaVersion = "0.3.0"
+var mokaVersion = "0.4.0"
 
 const requiredJDK = 25
 
@@ -46,10 +47,27 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "help", "-h", "--help":
+		if len(args) == 1 || len(args) == 2 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+			printUsage(stdout)
+			return 0
+		}
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "Usage: moka help [command]")
+			return 2
+		}
+		if helpFor(args[1]) == nil {
+			fmt.Fprintf(stderr, "moka help: unknown command %q; run 'moka help' to list commands\n", args[1])
+			return 2
+		}
+		args = []string{args[1], "--help"}
+	}
+
+	switch args[0] {
 	case "run":
 		return cmdRun(args[1:], stdin, stdout, stderr)
 	case "build":
-		return cmdBuild(args[1:], stderr)
+		return cmdBuild(args[1:], stdout, stderr)
 	case "test":
 		return cmdTest(args[1:], stdin, stdout, stderr)
 	case "lint":
@@ -67,10 +85,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "clean":
 		return cmdClean(args[1:], stdout, stderr)
 	case "version", "-v", "--version":
-		return cmdVersion(stdout)
-	case "help", "-h", "--help":
-		printUsage(stdout)
-		return 0
+		return cmdVersion(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "moka: unknown command %q\n\n", args[0])
 		printUsage(stderr)
@@ -78,65 +93,93 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 }
 
+const quickstart = "moka new hello && moka run hello"
+
+type commandDoc struct{ name, args, summary, examples string }
+
+var commandHelp = []commandDoc{
+	{"run", "[flags] [file.java|dir] [args...]", "Run a file or project (default: current directory). Arguments after the target go to main.", "moka run Hello.java world"},
+	{"build", "[flags] [file.java|dir]", "Build a self-contained JAR from a file or project (default: current directory).", "moka build -o app.jar ."},
+	{"test", "[flags] [dir]", "Run tests in src/test with assertions enabled. Use non-private void test*() methods or JUnit 5.", "moka test --filter EchoTest#testEcho --json"},
+	{"lint", "[flags] [file.java|dir]", "Check a Java file or project (default: current directory).", "moka lint --file src/main/Main.java --json"},
+	{"new", "[flags] <path>", "Create a project in a new directory.", quickstart},
+	{"init", "[flags] [path]", "Initialize an existing directory (default: current directory).", "moka init ."},
+	{"add", "[flags] <path|repo@ref|group:artifact:version>", "Add one dependency to the current moka.toml. --test and --processor are mutually exclusive.", `moka add github.com/xgrimauu/moka-web@v0.3.0
+  moka add --name moka-web ../moka-web
+  moka add --test org.junit.jupiter:junit-jupiter:5.11.4`},
+	{"sync", "[dir]", "Resolve project dependencies and refresh moka.lock.", "moka sync ."},
+	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
+	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
+	{"clean", "[--all]", "Remove cached build outputs.", "moka clean"},
+	{"version", "", "Show the moka version and detected JDK.", "moka version"},
+}
+
+func helpFor(name string) *commandDoc {
+	for i := range commandHelp {
+		if commandHelp[i].name == name {
+			return &commandHelp[i]
+		}
+	}
+	return nil
+}
+
+func (cmd commandDoc) usage() string {
+	return strings.TrimSpace(cmd.name + " " + cmd.args)
+}
+
 func printUsage(writer io.Writer) {
-	fmt.Fprint(writer, `moka - fast Java build and run tool
+	fmt.Fprintf(writer, `moka - fast Java build and run tool
+
+Quickstart (requires JDK %d):
+  %s
 
 Usage:
-  moka run [flags] [file.java|dir] [args...]
-  moka build [flags] [file.java|dir]
-  moka test [flags] [dir]
-  moka lint [flags] [dir]
-  moka new [flags] <path>   Create a project in a new directory
-  moka init [flags] [path]  Initialize an existing directory (default: current)
-  moka add [--processor|--test] [--name <alias>] <path|repo@ref|group:artifact:version>
-  moka sync
-  moka deps [--json]
-  moka daemon <start|stop|status>
-  moka clean [--all]
-  moka version
+`, requiredJDK, quickstart)
+	for _, cmd := range commandHelp {
+		fmt.Fprint(writer, "  moka "+cmd.usage())
+		if cmd.name == "new" || cmd.name == "init" {
+			fmt.Fprint(writer, "  "+cmd.summary)
+		}
+		fmt.Fprintln(writer)
+	}
+	fmt.Fprintln(writer, "\nRun 'moka help <command>' for flags and examples.")
+}
 
-Flags for run:
-  --release <ver>     Target Java release version
-  --enable-preview    Enable preview Java language features
-  --main <class>      Main class name to execute
-  --jvm-arg <arg>     Extra argument passed to java (repeatable)
-  --no-cache          Recompile even if cached classes exist
-  --no-daemon         Run javac directly instead of persistent worker
-  --timing            Print compile and run timings to stderr
+func commandFlags(name string, stderr io.Writer) *flag.FlagSet {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	// Wait for Parse to distinguish a help request from a usage error.
+	flags.Usage = func() {}
+	return flags
+}
 
-Flags for build:
-  -o <path>           Output path (.jar creates a self-contained fat JAR, otherwise .class directory)
-  --release <ver>     Target Java release version
-  --enable-preview    Enable preview Java language features
-  --main <class>      Main-Class entry for JAR manifest
-  --no-cache          Recompile even if cached classes exist
-  --no-daemon         Run javac directly instead of persistent worker
-  --timing            Print compile and output timings to stderr
-
-Flags for test:
-  --filter <pattern>  Run only tests matching substring (Class, method, or Class#method)
-  --json              Emit test results as JSON
-  --release <ver>     Target Java release version
-  --enable-preview    Enable preview Java language features
-  --jvm-arg <arg>     Extra argument passed to java (repeatable)
-  --no-cache          Recompile even if cached classes exist
-  --no-daemon         Run javac directly instead of persistent worker
-  --timing            Print compile and run timings to stderr
-
-Flags for lint:
-  --file <file.java>  Lint a single Java file (uses enclosing project classpath if inside one)
-  --json              Emit diagnostics as a JSON array
-  --strict            Treat rules set to "warn" as blocking errors
-  --release <ver>     Target Java release version
-  --enable-preview    Enable preview Java language features
-  --no-daemon         Run javac directly instead of persistent worker
-  --timing            Print lint timing to stderr
-
-Flags for new and init:
-  --name <name>       Project name (default: directory name)
-  --org <org>         Organization identifier (e.g. com.example)
-  --java <ver>        Target Java release (default: 25; builds require JDK 25)
-`)
+func flagExitCode(flags *flag.FlagSet, stdout io.Writer, err error) int {
+	w, code := flags.Output(), 2
+	if errors.Is(err, flag.ErrHelp) {
+		w, code = stdout, 0
+	}
+	cmd := helpFor(flags.Name())
+	fmt.Fprintf(w, "Usage: moka %s\n%s\n\nExamples:\n  %s\n", cmd.usage(), cmd.summary, cmd.examples)
+	first := true
+	flags.VisitAll(func(f *flag.Flag) {
+		if first {
+			fmt.Fprintln(w, "\nFlags:")
+			first = false
+		}
+		label := "-" + f.Name
+		if len(f.Name) > 1 {
+			label = "-" + label
+		}
+		value, usage := flag.UnquoteUsage(f)
+		if value != "" {
+			label += " <" + value + ">"
+		}
+		if f.DefValue != "" && f.DefValue != "false" {
+			usage += " (default: " + f.DefValue + ")"
+		}
+		fmt.Fprintf(w, "  %-20s %s\n", label, usage)
+	})
+	return code
 }
 
 func resolveToolchain() (string, JDK, error) {
@@ -145,11 +188,15 @@ func resolveToolchain() (string, JDK, error) {
 		return "", JDK{}, err
 	}
 	jdk, err := detectJDK(cacheDir)
-	if err != nil {
-		return "", JDK{}, fmt.Errorf("JDK %d required; set MOKA_JAVA_HOME to a JDK %d installation: %w", requiredJDK, requiredJDK, err)
+	if err == nil && jdk.MajorVersion != requiredJDK {
+		err = fmt.Errorf("found %s at %s", jdk.Version, jdk.Home)
 	}
-	if jdk.MajorVersion != requiredJDK {
-		return "", JDK{}, fmt.Errorf("JDK %d required, found %s at %s; set MOKA_JAVA_HOME to a JDK %d installation", requiredJDK, jdk.Version, jdk.Home, requiredJDK)
+	if err != nil {
+		hint := fmt.Sprintf("set MOKA_JAVA_HOME to the path of a JDK %d installation", requiredJDK)
+		if runtime.GOOS == "darwin" {
+			hint += fmt.Sprintf("\nOn macOS, if installed:\n  export MOKA_JAVA_HOME=\"$(/usr/libexec/java_home -F -v %d)\"", requiredJDK)
+		}
+		return "", JDK{}, fmt.Errorf("JDK %d required, %w; %s", requiredJDK, err, hint)
 	}
 	return cacheDir, jdk, nil
 }
@@ -216,27 +263,23 @@ func reorderFlags(args []string, valueFlags ...string) []string {
 
 func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
-	flagSet := flag.NewFlagSet("run", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("run", stderr)
 
 	var options CompileOptions
 	var explicitMain string
 	var showTiming bool
 	var jvmArgs stringSliceFlag
 
-	flagSet.StringVar(&options.Release, "release", "", "target Java release")
+	flagSet.StringVar(&options.Release, "release", "", "target Java release `version`")
 	flagSet.BoolVar(&options.EnablePreview, "enable-preview", false, "enable preview features")
-	flagSet.StringVar(&explicitMain, "main", "", "main class name")
-	flagSet.Var(&jvmArgs, "jvm-arg", "extra JVM argument")
+	flagSet.StringVar(&explicitMain, "main", "", "main `class` to execute")
+	flagSet.Var(&jvmArgs, "jvm-arg", "extra JVM `argument` (repeatable)")
 	flagSet.BoolVar(&options.NoCache, "no-cache", false, "bypass build cache")
 	flagSet.BoolVar(&options.NoDaemon, "no-daemon", false, "disable persistent compiler worker")
 	flagSet.BoolVar(&showTiming, "timing", false, "print timings")
 
 	if err := flagSet.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 
 	remainingArgs := flagSet.Args()
@@ -307,31 +350,27 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
-func cmdBuild(args []string, stderr io.Writer) int {
+func cmdBuild(args []string, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
 	reorderedArgs := reorderFlags(args, "o", "release", "main")
 
-	flagSet := flag.NewFlagSet("build", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("build", stderr)
 
 	var options CompileOptions
 	var outputPath string
 	var explicitMain string
 	var showTiming bool
 
-	flagSet.StringVar(&outputPath, "o", "", "output .jar file or directory")
-	flagSet.StringVar(&options.Release, "release", "", "target Java release")
+	flagSet.StringVar(&outputPath, "o", "", "output `path` (.jar file or classes directory)")
+	flagSet.StringVar(&options.Release, "release", "", "target Java release `version`")
 	flagSet.BoolVar(&options.EnablePreview, "enable-preview", false, "enable preview features")
-	flagSet.StringVar(&explicitMain, "main", "", "Main-Class for JAR manifest")
+	flagSet.StringVar(&explicitMain, "main", "", "main `class` for the JAR manifest")
 	flagSet.BoolVar(&options.NoCache, "no-cache", false, "bypass build cache")
 	flagSet.BoolVar(&options.NoDaemon, "no-daemon", false, "disable persistent compiler worker")
 	flagSet.BoolVar(&showTiming, "timing", false, "print timings")
 
 	if err := flagSet.Parse(reorderedArgs); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 
 	positionalArgs := flagSet.Args()
@@ -425,27 +464,23 @@ func printStageTiming(stderr io.Writer, depsDuration time.Duration, depCount int
 
 func cmdLint(args []string, stdout, stderr io.Writer) int {
 	reorderedArgs := reorderFlags(args, "file", "release")
-	flagSet := flag.NewFlagSet("lint", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("lint", stderr)
 
 	var options LintOptions
 	var asJSON bool
 	var strict bool
 	var showTiming bool
 
-	flagSet.StringVar(&options.File, "file", "", "single .java file to lint")
+	flagSet.StringVar(&options.File, "file", "", "single Java `file` to lint")
 	flagSet.BoolVar(&asJSON, "json", false, "output diagnostics as JSON")
 	flagSet.BoolVar(&strict, "strict", false, "treat warn rules as blocking errors")
-	flagSet.StringVar(&options.Release, "release", "", "target Java release")
+	flagSet.StringVar(&options.Release, "release", "", "target Java release `version`")
 	flagSet.BoolVar(&options.EnablePreview, "enable-preview", false, "enable preview features")
 	flagSet.BoolVar(&options.NoDaemon, "no-daemon", false, "disable persistent compiler worker")
 	flagSet.BoolVar(&showTiming, "timing", false, "print timings")
 
 	if err := flagSet.Parse(reorderedArgs); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 
 	positionalArgs := flagSet.Args()
@@ -519,31 +554,19 @@ func cmdLint(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdProject(command string, args []string, stdout, stderr io.Writer) int {
-	flagSet := flag.NewFlagSet(command, flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
-	flagSet.Usage = func() {
-		if command == "new" {
-			fmt.Fprintln(stderr, "Usage: moka new [flags] <path> (create a new directory)")
-		} else {
-			fmt.Fprintln(stderr, "Usage: moka init [flags] [path] (existing directory, default: current)")
-		}
-		flagSet.PrintDefaults()
-	}
+	flagSet := commandFlags(command, stderr)
 	manifest := Manifest{Main: "Main"}
-	flagSet.Func("name", "project name (default: directory name)", func(value string) error {
+	flagSet.Func("name", "project `name` (default: directory name)", func(value string) error {
 		if value == "" {
 			return errors.New("project name cannot be empty")
 		}
 		manifest.Name = value
 		return nil
 	})
-	flagSet.StringVar(&manifest.Org, "org", "", "organization identifier (e.g. com.example)")
-	flagSet.IntVar(&manifest.Java, "java", requiredJDK, "target Java release")
+	flagSet.StringVar(&manifest.Org, "org", "", "organization `identifier` (e.g. com.example)")
+	flagSet.IntVar(&manifest.Java, "java", requiredJDK, "target Java release `version`")
 	if err := flagSet.Parse(reorderFlags(args, "name", "org", "java")); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 
 	if flagSet.NArg() > 1 {
@@ -586,6 +609,12 @@ func cmdProject(command string, args []string, stdout, stderr io.Writer) int {
 		verb = "created"
 	}
 	fmt.Fprintf(stdout, "%s %s (java %d) in %s\n", verb, name, manifest.Java, dir)
+	if command == "new" {
+		if strings.HasPrefix(path, "-") {
+			path = "./" + path
+		}
+		fmt.Fprintf(stdout, "  moka run '%s'\n", strings.ReplaceAll(path, "'", `'\''`))
+	}
 	return 0
 }
 
@@ -647,21 +676,17 @@ func writeNewFile(root *os.Root, path, content string) error {
 
 func cmdAdd(args []string, stdout, stderr io.Writer) int {
 	reorderedArgs := reorderFlags(args, "name")
-	flagSet := flag.NewFlagSet("add", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("add", stderr)
 
 	var alias string
 	var asProcessor bool
 	var asTest bool
-	flagSet.StringVar(&alias, "name", "", "local dependency alias name")
+	flagSet.StringVar(&alias, "name", "", "dependency `alias` for a local path or Git repository")
 	flagSet.BoolVar(&asProcessor, "processor", false, "add as a compile-time JSR-269 annotation processor")
 	flagSet.BoolVar(&asTest, "test", false, "add as a test-only source or JAR dependency")
 
 	if err := flagSet.Parse(reorderedArgs); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 	if asProcessor && asTest {
 		fmt.Fprintln(stderr, "moka add: cannot combine --processor and --test")
@@ -834,13 +859,17 @@ func looksLikeMavenSpec(spec string) bool {
 }
 
 func cmdSync(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 1 {
+	flagSet := commandFlags("sync", stderr)
+	if err := flagSet.Parse(reorderFlags(args)); err != nil {
+		return flagExitCode(flagSet, stdout, err)
+	}
+	if flagSet.NArg() > 1 {
 		fmt.Fprintln(stderr, "moka sync: expected at most one directory")
 		return 2
 	}
 	projectDir := "."
-	if len(args) == 1 {
-		projectDir = args[0]
+	if flagSet.NArg() == 1 {
+		projectDir = flagSet.Arg(0)
 	}
 
 	manifest, exists, err := loadManifest(projectDir)
@@ -875,16 +904,12 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdDeps(args []string, stdout, stderr io.Writer) int {
-	flagSet := flag.NewFlagSet("deps", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("deps", stderr)
 	var asJSON bool
 	flagSet.BoolVar(&asJSON, "json", false, "output dependencies as JSON")
 
 	if err := flagSet.Parse(reorderFlags(args)); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 	if flagSet.NArg() > 1 {
 		fmt.Fprintln(stderr, "moka deps: expected at most one directory")
@@ -963,7 +988,11 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 }
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
+	flagSet := commandFlags("daemon", stderr)
+	if err := flagSet.Parse(args); err != nil {
+		return flagExitCode(flagSet, stdout, err)
+	}
+	if flagSet.NArg() != 1 {
 		fmt.Fprintln(stderr, "moka daemon: expected start, stop, or status")
 		return 2
 	}
@@ -974,7 +1003,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	switch args[0] {
+	switch flagSet.Arg(0) {
 	case "status":
 		status := getDaemonStatus(jdk, cacheDir)
 		if status.Running {
@@ -1005,21 +1034,17 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	default:
-		fmt.Fprintf(stderr, "moka daemon: unknown action %q (expected start, stop, or status)\n", args[0])
+		fmt.Fprintf(stderr, "moka daemon: unknown action %q (expected start, stop, or status)\n", flagSet.Arg(0))
 		return 2
 	}
 }
 
 func cmdClean(args []string, stdout, stderr io.Writer) int {
-	flagSet := flag.NewFlagSet("clean", flag.ContinueOnError)
-	flagSet.SetOutput(stderr)
+	flagSet := commandFlags("clean", stderr)
 	var cleanAll bool
 	flagSet.BoolVar(&cleanAll, "all", false, "also remove cached downloaded dependencies")
 	if err := flagSet.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+		return flagExitCode(flagSet, stdout, err)
 	}
 	if flagSet.NArg() != 0 {
 		fmt.Fprintln(stderr, "moka clean: unexpected arguments")
@@ -1047,7 +1072,15 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdVersion(stdout io.Writer) int {
+func cmdVersion(args []string, stdout, stderr io.Writer) int {
+	flagSet := commandFlags("version", stderr)
+	if err := flagSet.Parse(args); err != nil {
+		return flagExitCode(flagSet, stdout, err)
+	}
+	if flagSet.NArg() != 0 {
+		fmt.Fprintln(stderr, "moka version: unexpected arguments")
+		return 2
+	}
 	cacheDir, _ := resolveCacheDir()
 	jdk, err := detectJDK(cacheDir)
 	if err != nil {

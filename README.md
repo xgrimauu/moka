@@ -51,29 +51,15 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 
 ## Quick start
 
-Install the latest prebuilt binary on macOS or Linux. Builds require JDK 25:
+Install [Moka v0.4.0](https://github.com/xgrimauu/moka/releases/tag/v0.4.0) on macOS or Linux. Builds require JDK 25. If your default JDK differs, set `MOKA_JAVA_HOME` to your JDK 25 directory first. On macOS, use `export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/main/install.sh | sh
-```
-
-The installer detects your OS and CPU architecture, verifies the SHA-256 checksum against `checksums.txt`, and places `moka` in `~/.local/bin/moka`. The release archive is under 3 MiB compressed and unpacks to a single 7 MiB static binary with `moka-worker.jar` embedded inside. Set `MOKA_VERSION=v0.3.0` to pin a release or `MOKA_INSTALL_DIR=/usr/local/bin` to change the target directory. Make sure `~/.local/bin` is on your `PATH`:
-
-```sh
+curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/v0.4.0/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
+moka version
 ```
 
-To build and install from source instead, install Go 1.24 or newer and JDK 25:
-
-```sh
-git clone https://github.com/xgrimauu/moka.git
-cd moka
-make install
-```
-
-`make install` compiles `cli/worker/moka-worker.jar` and `cli/moka` and copies the standalone binary to `~/.local/bin/moka`. Use `make link` if you are developing `moka` itself and want `~/.local/bin/moka` symlinked to `cli/moka`.
-
-Create a project and run it:
+Check that `moka version` reports JDK 25. Then create a project and run it to print `Hello from my-app!`:
 
 ```sh
 moka new --org com.example my-app
@@ -81,11 +67,28 @@ cd my-app
 moka run
 ```
 
+### Try a JSON service
+
+Try the [moka-web v0.3.0](https://github.com/xgrimauu/moka-web/tree/v0.3.0) example. It tests and runs a POST endpoint that echoes a Java record.
+
+```sh
+git clone --branch v0.3.0 --depth 1 https://github.com/xgrimauu/moka-web.git
+cd moka-web
+moka test examples/echo
+moka run examples/echo
+```
+
+In another terminal, try `curl -H 'Content-Type: application/json' -d '{"text":"hello"}' http://127.0.0.1:8097/echo`. See the [walkthrough](docs/agents.md#json-echo-service) to build your own service.
+
+### Project commands
+
+To install from source, clone this repository and run `make install` from its root with Git, Make, Go 1.24+ and JDK 25 on `PATH`. Use `make link` if you want `~/.local/bin/moka` symlinked to the checkout's `cli/moka`.
+
 `moka new <path>` creates a new directory and refuses to overwrite an existing one. For an existing directory, run `moka init` inside it or `moka init <path>` from outside. Both commands keep the directory name as the project name unless you pass `--name`.
 
 **Migrating from 0.3.0:** the positional argument to `init` is now a directory. To name the project in the current directory, use `moka init --name my-app`.
 
-You can also run a single `.java` file with no manifest at all:
+From the `moka` checkout, you can also run a single `.java` file with no manifest at all:
 
 ```sh
 moka run cli/examples/Hello.java world
@@ -112,7 +115,7 @@ my-app/
         application.yml
 ```
 
-Here is a full example of `moka.toml` using local packages, Git test packages, Maven Central dependencies, annotation processors, and lint rules:
+Here is a full example of `moka.toml` using Git packages, Maven Central dependencies, annotation processors, and lint rules:
 
 ```toml
 # Project metadata and target Java release
@@ -123,7 +126,7 @@ main = "Main"
 
 # Source dependencies: local directories or pinned Git repositories
 [dependencies]
-moka-json = "../moka-json"
+moka-web = "github.com/xgrimauu/moka-web@v0.3.0"
 
 # Test-only source dependencies: excluded from moka run, moka lint, and fat JARs
 [test.dependencies]
@@ -250,11 +253,14 @@ moka version
 
 The build tool is only half the story. Modern Java already has virtual threads, `HttpServer`, `HttpClient`, records, and `java.lang.classfile` in the JDK. Most everyday backend work does not need megabytes of reflection frameworks on top of it.
 
-The plan is to grow a small set of explicit, reflection-free Java libraries distributed as pinned Git source packages alongside `moka`:
+Moka libraries are distributed as pinned Git source packages:
 
 1. [moka-arch](https://github.com/xgrimauu/moka-arch) enforces package, layer, and controller method-return rules including nested response fields in 19 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
-2. [moka-web](https://github.com/xgrimauu/moka-web) provides a zero-dependency, reflection-free JSON web server on `jdk.httpserver` and virtual threads with separated server configuration and domain route declarations.
-3. Small focused packages for outbound HTTP (`moka-http`), compile-time JSON serialization without reflection, explicit SQL, and structured logging will follow the same zero-magic rule.
+2. [moka-web](https://github.com/xgrimauu/moka-web) provides a zero-dependency HTTP server on `jdk.httpserver` and virtual threads. The built-in JSON codec caches record metadata on first use.
+
+Planned features:
+
+3. Focused packages for outbound HTTP (`moka-http`), explicit SQL, and structured logging.
 4. Editor sync (`moka ide`) will generate IntelliJ and VS Code metadata from `moka.toml` and `moka.lock` without maintaining custom editor plugins.
 5. Optional GraalVM Native Image builds via `moka build --native` become straightforward once projects and libraries stay free of runtime reflection.
 

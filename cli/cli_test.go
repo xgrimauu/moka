@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,15 +39,16 @@ func writeJavaFile(t *testing.T, dir, name, content string) string {
 func TestCLINewQuickstart(t *testing.T) {
 	cacheDir := t.TempDir()
 	t.Chdir(t.TempDir())
-	if code, _, stderr := execCLI(t, cacheDir, "", "new", "--org", "com.example", "apps/my-app"); code != 0 {
-		t.Fatalf("new: %s", stderr)
+	const path = "Sam's apps/my-app"
+	code, out, stderr := execCLI(t, cacheDir, "", "new", "--org", "com.example", path)
+	if code != 0 || !strings.Contains(out, `moka run 'Sam'\''s apps/my-app'`) {
+		t.Fatalf("new: out=%q err=%q", out, stderr)
 	}
-	t.Chdir("apps/my-app")
-	m, ok, err := loadManifest(".")
-	if err != nil || !ok || m.Name != "my-app" || m.Org != "com.example" || m.Java != 25 || m.Main != "Main" || !isExistingDir("src/test") {
+	m, ok, err := loadManifest(path)
+	if err != nil || !ok || m.Name != "my-app" || m.Org != "com.example" || m.Java != 25 || m.Main != "Main" || !isExistingDir(filepath.Join(path, "src/test")) {
 		t.Fatalf("unexpected project: manifest=%+v err=%v", m, err)
 	}
-	if code, out, stderr := execCLI(t, cacheDir, "", "run"); code != 0 || strings.TrimSpace(out) != "Hello from my-app!" {
+	if code, out, stderr := execCLI(t, cacheDir, "", "run", path); code != 0 || strings.TrimSpace(out) != "Hello from my-app!" {
 		t.Fatalf("run: code=%d out=%q err=%q", code, out, stderr)
 	}
 }
@@ -57,6 +59,13 @@ func TestCLIBuildRequiresJDK25(t *testing.T) {
 	writeJavaFile(t, ".", "src/test/ExampleTest.java", "class ExampleTest { void testExample() {} }")
 	home := t.TempDir()
 	t.Setenv("MOKA_JAVA_HOME", home)
+	const macFix = `export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"`
+	hasHint := func(stderr string) bool {
+		return strings.Contains(stderr, "set MOKA_JAVA_HOME") && strings.Contains(stderr, macFix) == (runtime.GOOS == "darwin")
+	}
+	if code, _, stderr := execCLI(t, cacheDir, "", "build"); code != 1 || !strings.Contains(stderr, "JDK 25 required") || !hasHint(stderr) {
+		t.Fatalf("missing JDK: code=%d stderr=%q", code, stderr)
+	}
 	if err := os.Mkdir(filepath.Join(home, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +78,7 @@ func TestCLIBuildRequiresJDK25(t *testing.T) {
 		writeJavaFile(t, home, "release", `JAVA_VERSION="`+version+`"`)
 		for _, command := range []string{"build", "run", "lint", "test"} {
 			code, _, stderr := execCLI(t, cacheDir, "", command)
-			if code != 1 || !strings.Contains(stderr, "JDK 25 required, found "+version) || !strings.Contains(stderr, "MOKA_JAVA_HOME") {
+			if code != 1 || !strings.Contains(stderr, "JDK 25 required, found "+version) || !hasHint(stderr) {
 				t.Errorf("%s on %s: code=%d stderr=%q", command, version, code, stderr)
 			}
 		}
@@ -81,8 +90,8 @@ func TestCLIInitExisting(t *testing.T) {
 	t.Chdir(t.TempDir())
 	const original = "public class Main {}\n"
 	main := writeJavaFile(t, "existing", "src/main/Main.java", original)
-	if code, _, stderr := execCLI(t, cacheDir, "", "init", "existing", "--java", "17"); code != 0 {
-		t.Fatalf("init: %s", stderr)
+	if code, out, stderr := execCLI(t, cacheDir, "", "init", "existing", "--java", "17"); code != 0 || strings.Contains(out, "moka run") {
+		t.Fatalf("init: out=%q err=%q", out, stderr)
 	}
 	if data, err := os.ReadFile(main); err != nil || string(data) != original {
 		t.Fatalf("existing source changed: %q, %v", data, err)
@@ -178,11 +187,11 @@ public class Echo {
 	file := writeJavaFile(t, workDir, "dir with spaces/Echo.java", source)
 
 	// Flags after filename must go to Echo.main, NOT moka.
-	exitCode, stdout, stderr := execCLI(t, cacheDir, "hello-stdin\n", "run", "--timing", "--jvm-arg", "-Dmoka.k=val", file, "--flag", "123")
+	exitCode, stdout, stderr := execCLI(t, cacheDir, "hello-stdin\n", "run", "--timing", "--jvm-arg", "-Dmoka.k=val", file, "--help", "123")
 	if exitCode != 0 {
 		t.Fatalf("expected exit 0, got %d; stderr=%s", exitCode, stderr)
 	}
-	if strings.TrimSpace(stdout) != "in=hello-stdin args=--flag,123 prop=val" {
+	if strings.TrimSpace(stdout) != "in=hello-stdin args=--help,123 prop=val" {
 		t.Fatalf("unexpected stdout: %q", stdout)
 	}
 	if !strings.Contains(stderr, "moka: compile") {
@@ -381,6 +390,72 @@ public class Greeter {
 	}
 }
 
+func TestCLICommandHelp(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("MOKA_JAVA_HOME", filepath.Join(dir, "missing-jdk"))
+	t.Setenv("MOKA_CACHE_DIR", filepath.Join(dir, "cache"))
+	for _, tc := range []struct {
+		command, args string
+		want          []string
+	}{
+		{"add", "[flags] <path|repo@ref|group:artifact:version>", []string{"moka add github.com/xgrimauu/moka-web@", "moka add --name moka-web ../moka-web\n", "moka add --test ", "--processor"}},
+		{"run", "[flags] [file.java|dir] [args...]", []string{"moka run Hello.java world", "--jvm-arg", "--main"}},
+		{"build", "[flags] [file.java|dir]", []string{"moka build -o", "-o <path>", "--release"}},
+		{"test", "[flags] [dir]", []string{"src/test", "void test*()", "moka test --filter", "--json", "--timing"}},
+		{"lint", "[flags] [file.java|dir]", []string{"moka lint --file", "--strict"}},
+		{"new", "[flags] <path>", []string{"moka new hello && moka run hello", "--java", "--org"}},
+		{"init", "[flags] [path]", []string{"existing directory", "moka init .", "--name"}},
+		{"deps", "[--json] [dir]", []string{"moka deps --json", "output dependencies as JSON"}},
+		{"sync", "[dir]", []string{"moka.lock", "moka sync ."}},
+		{"daemon", "<start|stop|status>", []string{"moka daemon status"}},
+		{"version", "", []string{"detected JDK"}},
+		{"clean", "[--all]", []string{"--all", "downloaded dependencies"}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			code := runCLI([]string{"help", tc.command}, nil, &out, &stderr)
+			usage := strings.TrimSpace("Usage: moka "+tc.command+" "+tc.args) + "\n"
+			if code != 0 || stderr.Len() != 0 || !strings.HasPrefix(out.String(), usage) {
+				t.Fatalf("help: code=%d out=%q err=%q", code, out.String(), stderr.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("missing %q in:\n%s", want, out.String())
+				}
+			}
+			var direct bytes.Buffer
+			if code := runCLI([]string{tc.command, "--help"}, nil, &direct, &stderr); code != 0 || stderr.Len() != 0 || direct.String() != out.String() {
+				t.Errorf("--help differs: code=%d out=%q err=%q", code, direct.String(), stderr.String())
+			}
+		})
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("help should leave the directory empty: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestCLIUsageErrors(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"help", "nonexistent"}, `moka help: unknown command "nonexistent"`},
+		{[]string{"help", "run", "extra"}, "Usage: moka help"},
+		{[]string{"build", "--unknown"}, "Usage: moka build"},
+		{[]string{"run", "--unknown", "--help"}, "Usage: moka run"},
+		{[]string{"daemon", "--unknown"}, "Usage: moka daemon"},
+		{[]string{"version", "--unknown"}, "Usage: moka version"},
+		{[]string{"clean", "--unknown"}, "Usage: moka clean"},
+	} {
+		var out, stderr bytes.Buffer
+		code := runCLI(tc.args, nil, &out, &stderr)
+		if code != 2 || out.Len() != 0 || !strings.Contains(stderr.String(), tc.want) {
+			t.Errorf("%q: code=%d out=%q err=%q", tc.args, code, out.String(), stderr.String())
+		}
+	}
+}
+
 func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 	cacheDir := t.TempDir()
 	workDir := t.TempDir()
@@ -407,9 +482,9 @@ func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 		t.Fatalf("unexpected version output: code=%d out=%q", exitCode, stdout)
 	}
 
-	exitCode, stdout, _ = execCLI(t, cacheDir, "", "help")
-	if exitCode != 0 || !strings.Contains(stdout, "moka run") {
-		t.Fatalf("unexpected help output: code=%d out=%q", exitCode, stdout)
+	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "help")
+	if exitCode != 0 || stderr != "" || !strings.Contains(stdout, "moka new hello && moka run hello") {
+		t.Fatalf("unexpected help output: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 
 	exitCode, _, stderr = execCLI(t, cacheDir, "", "nope")

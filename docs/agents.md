@@ -6,14 +6,16 @@ This guide overrides those reflexes so you write fast, idiomatic Java 25 code fo
 
 ## Installing `moka`
 
-If `moka` is not on `PATH` on a macOS or Linux machine with JDK 25, install the prebuilt static binary:
+If `moka` is missing or doesn't recognize `moka new`, [install the current release](../README.md#quick-start). Before creating a project, check that `moka version` reports JDK 25. On Linux, set `MOKA_JAVA_HOME` to your JDK 25 directory. On macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/xgrimauu/moka/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"
+moka version
 ```
 
 ## First rules when entering a `moka` repository
+
+Starting from scratch? In an **existing empty directory**, use `moka init`. To create a **new directory**, use `moka new my-app` from its parent. Both generate `src/main/Main.java` with a complete hello-world class. Read that file and replace its contents when writing your app. Never append imports below the generated class.
 
 1. Read `moka.toml` first. It tells you the Java release, main class, dependencies, test dependencies, annotation processors, and lint rules.
 2. Never create `build.gradle`, `build.gradle.kts`, `settings.gradle`, `pom.xml`, or `gradlew`.
@@ -65,7 +67,7 @@ orders-api/
         test.properties
 ```
 
-A typical `moka.toml` stays under 20 lines:
+A typical `moka.toml`:
 
 ```toml
 org = "com.example"
@@ -74,7 +76,7 @@ java = 25
 main = "Main"
 
 [dependencies]
-moka-web = "github.com/xgrimauu/moka-web@v0.2.0"
+moka-web = "github.com/xgrimauu/moka-web@v0.3.0"
 
 [test.dependencies]
 moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
@@ -87,151 +89,73 @@ rawtypes = "error"
 
 Add `[test.maven]` with `"org.junit.jupiter:junit-jupiter" = "5.11.4"` only when migrating an existing JUnit 5 suite or when you genuinely need JUnit features like `@ParameterizedTest` or existing JUnit extensions.
 
-## Canonical `moka-web` and wiring pattern
+## JSON echo service
 
-Keep domain controllers focused on HTTP extraction and calling domain services. Never import `MokaServer`, `ServerConfig`, `ErrorPolicy`, or authentication middleware inside a domain controller.
+`ServerConfig.defaults()` includes a JSON codec for records as of `moka-web` v0.3.0. Use a custom `JsonCodec` if you need other types or serialization rules.
 
-```java
-// src/main/orders/OrderController.java
-package orders;
+From an existing empty directory:
 
-import web.BadRequestException;
-import web.Request;
-import web.Response;
-import web.Routes;
-
-import static web.Routes.get;
-import static web.Routes.post;
-
-public final class OrderController {
-
-    private final OrderService orderService;
-
-    public OrderController(OrderService orderService) {
-        this.orderService = orderService;
-    }
-
-    public Routes routes() {
-        return Routes.of(
-            get("/api/v1/orders/{id}", this::getOrder),
-            post("/api/v1/orders", this::createOrder)
-        );
-    }
-
-    private Response getOrder(Request request) {
-        return Response.okOrNotFound(orderService.findById(request.pathParam("id")));
-    }
-
-    private Response createOrder(Request request) {
-        String dealerId = request.header("X-Dealer-Id").notBlank();
-        CreateOrderRequest body = request.body(CreateOrderRequest.class, OrderController::validate);
-        return Response.created(orderService.create(dealerId, body));
-    }
-
-    private static void validate(CreateOrderRequest request) {
-        if (request.sku() == null || request.sku().isBlank()) {
-            throw new BadRequestException("sku must not be blank");
-        }
-    }
-}
+```sh
+moka init
+moka add github.com/xgrimauu/moka-web@v0.3.0
 ```
 
-Wire operational config, global middleware, scoped middleware, error policy, and domain route registration once in `Main.java`:
+Replace the entire generated `src/main/Main.java`. Keep `app()` so the server and tests share the same routes:
 
 ```java
-// src/main/Main.java
-import orders.OrderController;
-import orders.OrderService;
-import web.BadRequestException;
-import web.ErrorPolicy;
+import java.io.IOException;
+import web.HttpApp;
 import web.MokaServer;
 import web.Response;
-import web.Router;
 import web.Routes;
 import web.ServerConfig;
 
-import java.time.Duration;
-
-import static web.Routes.get;
-
 public final class Main {
+    public record Message(String text) {}
 
-    public static void main(String[] args) throws Exception {
-        OrderService orderService = new OrderService();
-        OrderController orderController = new OrderController(orderService);
+    static HttpApp app() {
+        var config = ServerConfig.defaults().withHost("127.0.0.1").withPort(8097);
+        var routes = Routes.of(Routes.post("/echo", req -> Response.ok(req.body(Message.class))));
+        return HttpApp.of(config, routes);
+    }
 
-        ErrorPolicy errors = (request, error) -> switch (error) {
-            case BadRequestException bad -> Response.problem(400, "Bad Request", bad.getMessage());
-            default -> null; // falls back to moka-web defaults including 413 and 500
-        };
-
-        ServerConfig config = ServerConfig.defaults(jsonCodec)
-            .withPort(8080)
-            .withShutdownGrace(Duration.ofSeconds(5))
-            .withErrorPolicy(errors);
-
-        Router router = Router.of(
-            Routes.of(get("/health", req -> Response.rawJson(200, "{\"status\":\"UP\"}"))),
-            orderController.routes().with(dealerAuthMiddleware)
-        );
-
-        MokaServer server = MokaServer.start(config, router);
-        Runtime.getRuntime().addShutdownHook(new Thread(server::stop, "shutdown"));
+    public static void main(String[] args) throws IOException {
+        MokaServer.start(app());
     }
 }
 ```
 
-## Canonical testing pattern
-
-Start with zero-dependency Stage 1 `void test*()` methods in `src/test`. `moka test` always enables `-ea`, runs without reflection, and executes cached suites in roughly 40 milliseconds.
-
-Test HTTP routes directly through `HttpApp.handle(Request)` with no listening socket and no mocking framework:
+Create `src/test/EchoTest.java`. `HttpApp.handle` runs the handler in memory. `Router` only matches routes. Use `withJsonBody` to test decoding. The body of `Response.Json` is still a Java object here.
 
 ```java
-// src/test/orders/OrderControllerTest.java
-package orders;
-
-import web.HttpApp;
 import web.Request;
 import web.Response;
-import web.Router;
-import web.ServerConfig;
 
-class OrderControllerTest {
+class EchoTest {
+    void testEcho() {
+        var request = Request.post("/echo").withJsonBody("{\"text\":\"hello\"}");
+        var response = Main.app().handle(request);
+        assert response.status() == 200 : response;
+        assert response instanceof Response.Json json && json.body().equals(new Main.Message("hello"));
+    }
 
-    void testCreateOrderRejectsBlankSku() {
-        OrderController controller = new OrderController(new OrderService());
-        HttpApp app = HttpApp.of(ServerConfig.defaults(), Router.of(controller.routes()));
-
-        Response response = app.handle(
-            Request.post("/api/v1/orders", new CreateOrderRequest("  "))
-                .withHeader("X-Dealer-Id", "dealer-1")
-        );
-
-        assert response.status() == 400 : "expected 400, got " + response.status();
+    void testMalformedJson() {
+        var response = Main.app().handle(Request.post("/echo").withJsonBody("{"));
+        assert response.status() == 400 : response;
     }
 }
 ```
 
-Use [moka-arch](https://github.com/xgrimauu/moka-arch) in `src/test` to enforce package boundaries and prevent controllers from leaking domain types in responses:
+`moka test` discovers `testEcho` and enables assertions. After it passes, start the service:
 
-```java
-// src/test/orders/ArchitectureTest.java
-package orders;
+```sh
+moka test && moka run
+```
 
-import arch.Arch;
+In another terminal, expect HTTP 200 and `{"text":"hello"}`:
 
-class ArchitectureTest {
-
-    private static final Arch ARCH = Arch.of(OrderController.class);
-
-    void testControllersDoNotReturnDomainTypes() {
-        ARCH.classesIn("..controller..")
-            .publicMethods()
-            .mustNotReturn("..domain..")
-            .check();
-    }
-}
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"text":"hello"}' http://127.0.0.1:8097/echo
 ```
 
 ## Agent CLI workflow
@@ -243,11 +167,11 @@ Prefer `--json` and scoped flags to keep context small and parse results determi
 moka deps --json
 
 # Lint only the file you edited, or lint the whole project strictly
-moka lint --file src/main/orders/OrderController.java --json
+moka lint --file src/main/Main.java --json
 moka lint --strict --json
 
 # Run one targeted test during iteration, then run the full suite
-moka test --filter OrderControllerTest#testCreateOrderRejectsBlankSku --json
+moka test --filter EchoTest#testEcho --json
 moka test --json --timing
 
 # Build the final executable fat JAR

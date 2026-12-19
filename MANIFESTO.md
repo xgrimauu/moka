@@ -20,11 +20,11 @@ Wire dependencies through constructors in `main`, read execution order top to bo
 
 Skip single-implementation interfaces, `Abstract*` base classes, `@Order` lists, and runtime bytecode proxies. Add an abstraction only when a second real implementation earns it.
 
-### 3. Visible reflection, not banned libraries
+### 3. Fast feedback, visible reflection
 
-Runtime reflection slows startup, hides dependencies from the compiler, and complicates native builds. Plain code and compile-time code generation are better defaults.
+Prefer plain Java and keep configuration explicit. Never scan the classpath. A library may inspect an explicitly requested type on first use and cache its metadata, provided measurements show that each representative workflow's median time is at most 15% above its own baseline median.
 
-Still, real teams depend on existing Maven Central libraries. `moka` resolves Maven Central dependencies and standard JSR-269 annotation processors while auditing `java.lang.reflect` across every dependency in `moka.lock` and `moka deps`. Reflection stays possible when you need it and visible when you pay for it. Compiler-patching hacks like Lombok stay unsupported because standard Java records already solve the problem cleanly.
+`moka` audits dependency bytecode for `java.lang.reflect` and reports it in `moka.lock` and `moka deps`. Reflective Maven Central libraries and standard JSR-269 annotation processors remain supported. Compiler patches like Lombok do not.
 
 ### 4. Sub-second feedback changes how you work
 
@@ -38,14 +38,14 @@ Waiting two to five seconds on every edit or test run breaks focus for humans an
 
 Most backend services need routing, JSON, database queries, configuration, and tests. None of those require a 40-megabyte reflection container.
 
-The `moka` ecosystem favors small, zero-dependency Java 25 source libraries distributed as pinned Git repositories:
+The `moka` ecosystem favors small Java 25 libraries you can use independently:
 
-- [moka-arch](https://github.com/xgrimauu/moka-arch) enforces hexagonal and method-return architecture rules in one Java 25 file using `java.lang.classfile`.
-- [moka-web](https://github.com/xgrimauu/moka-web) separates server and middleware configuration from domain route declarations on `jdk.httpserver` and virtual threads, serving over 150,000 loopback requests per second with zero external JARs.
+- [moka-arch](https://github.com/xgrimauu/moka-arch) checks dependencies and method return types with `java.lang.classfile`, without reflection.
+- [moka-web](https://github.com/xgrimauu/moka-web) serves HTTP routes on `jdk.httpserver` and virtual threads.
 
 ### 6. Boring code serves humans and agents equally
 
-Code that reads top to bottom with explicit types and explicit wiring is easier for a new teammate to debug at 3 AM and easier for a coding agent to edit safely without guessing hidden framework behavior. Every `moka` command emits compact output and `--json` for scripts and agents.
+Code that reads top to bottom with explicit types and wiring is easier for a teammate to debug and for a coding agent to edit. `moka test`, `moka lint` and `moka deps` offer `--json` for scripts and agents.
 
 ## Why this matters in practice
 

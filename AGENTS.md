@@ -8,7 +8,7 @@ Read [MANIFESTO.md](MANIFESTO.md) for the core principles and [docs/agents.md](d
 
 Most delay in Java projects comes from Gradle and Maven, imperative Groovy or Kotlin build scripts, deep transitive dependency trees, reflection frameworks that scan classpaths at startup, and multi-gigabyte build daemons. Plain Java bytecode on OpenJDK starts in tens of milliseconds and provides virtual threads, ZGC, just-in-time optimization, and `java.base`.
 
-The long-term goal is a minimal Java toolchain paired with a clean, reflection-free Java ecosystem built incrementally.
+The goal is fast feedback on every edit, build, and test across the toolchain and its libraries.
 
 ## Design principles
 
@@ -16,7 +16,8 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - Drop the Java folder cargo cult. Put production sources in `src/main` and test sources in `src/test`, with packages starting directly under `src/main` and `src/test` and `org` stored in `moka.toml`. Never require `src/main/java/com/org/project/` directory nesting.
 - Target standard OpenJDK `.class` bytecode instead of writing a custom runtime or garbage collector.
 - Keep Go strictly for jobs where native startup or byte throughput matters, including 1 to 5 millisecond command-line startup, SHA-256 caching, lockfiles, parallel downloads, Unix socket communication, and fat JAR zipping. Write Java language analysis such as abstract syntax tree lint rules and test runners in Java inside the persistent worker when ready, because compiled Java bytecode in a warm daemon has near-zero runtime penalty versus Go and direct access to `jdk.compiler`.
-- Keep production Java code and future standard libraries free of runtime reflection, classpath scanning, and runtime bytecode proxies. Reflection does not break `moka` or slow down `javac`, so reflective Maven libraries remain usable on OpenJDK and are audited visibly through `uses_reflection` in `moka.lock` and `moka deps`. Avoiding reflection in production is a startup, simplicity, and GraalVM Native Image preference.
+- Prefer explicit Java and keep configuration overridable. Never scan the classpath or generate runtime bytecode proxies. Keep auditing reflective dependencies through `uses_reflection` in `moka.lock` and `moka deps`.
+- Allow reflection on explicitly requested types with cached metadata only when each representative workflow's measured median is at most 15% above its own baseline median. For JSON, compare a real POST against a working codec and separately measure an app that doesn't use JSON.
 - Keep the compiler loaded in the small embedded `MokaWorker` daemon over Unix domain sockets with a 128-megabyte heap cap and idle shutdown. Never force a cold `javac` startup on every edit, and fall back to direct `javac` when sockets are restricted.
 - Inspect `.class` bytecode in Go through `cli/classfile.go` for main-class detection, reflection auditing, test class discovery, and public-signature ABI hashing for incremental compilation.
 - Make outputs atomic and deterministic. Hash inputs with SHA-256, pin remote dependencies in TOML `moka.lock`, commit cache directories by atomic rename, write self-contained deterministic fat JARs by default, keep source directories free of `.class` files, and forward termination signals so child processes never linger.
@@ -52,8 +53,8 @@ The long-term goal is a minimal Java toolchain paired with a clean, reflection-f
 - `.github/workflows/release.yml` rebuilds `moka-worker.jar`, runs `make test`, cross-compiles static macOS and Linux binaries on `v*` tags with `mokaVersion` stamped via `-ldflags`, generates `checksums.txt`, and publishes GitHub Releases.
 - `install.sh` downloads the matching GitHub Release tarball, verifies its SHA-256 checksum, and installs `moka` to `~/.local/bin/moka`.
 - `worker/` is a flat `--release 17` `moka` project containing `worker/src/main/worker/{MokaWorker,LintRunner,LintDiagnostic,ImportChecks}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
-- `cli/` contains the Go module `moka` at version 0.3.0, the embedded precompiled `cli/worker/moka-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/moka`.
-- `cli/main.go` parses `run`, `build`, `test`, `lint`, `init`, `add`, `sync`, `deps`, `daemon`, `clean`, and `version`, wires standard input and output, forwards `SIGINT` and `SIGTERM`, executes `java`, and packages deterministic fat JARs.
+- `cli/` contains the Go module, the embedded precompiled `cli/worker/moka-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/moka`.
+- `cli/main.go` dispatches commands, including `new` and `init`, wires standard input and output, forwards `SIGINT` and `SIGTERM`, executes `java`, and packages deterministic fat JARs.
 - `cli/test_cmd.go` and `cli/junit_runner.go` implement `moka test` with two-stage cached compilation of `src/main` and `src/test`, Go bytecode discovery strictly in `src/test` for both Stage 1 `void test*()` methods and Stage 2 JUnit 5 classes, cached runner compilation, `-ea` execution, `--filter`, `--json`, and `--timing`.
 - `cli/lint.go` delegates linting to `MokaWorker` over Unix sockets or one-shot `--stdio`, applies `moka.toml` `[lint]` levels, filters `--file` findings, and formats plain or `--json` output.
 - `cli/manifest.go` reads and writes `moka.toml` and TOML `moka.lock` with `github.com/pelletier/go-toml/v2`, preserves comments on `moka add`, rejects unknown manifest keys, and computes remote dependency hashes so unchanged manifests skip resolution.
@@ -102,5 +103,5 @@ moka run bench --response-only
 ## Planned stages
 
 1. Add `moka ide` project file generation for IntelliJ and VS Code from `moka.toml` and `moka.lock`.
-2. Build small, explicit, reflection-free Java libraries for outbound HTTP (`moka-http`), compile-time JSON, explicit SQL, and structured logging alongside [moka-arch](https://github.com/xgrimauu/moka-arch) and [moka-web](https://github.com/xgrimauu/moka-web).
+2. Build small, focused Java libraries alongside [moka-arch](https://github.com/xgrimauu/moka-arch) and [moka-web](https://github.com/xgrimauu/moka-web).
 3. Add optional `moka build --native` integration for GraalVM Native Image on reflection-free projects.
