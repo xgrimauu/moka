@@ -1,18 +1,27 @@
 # Release checks
 
 The [GitHub Actions workflow](../../.github/workflows/release.yml) runs on pull
-requests, pushes to `main`, `v*` tags, and manual dispatch. Only a tag push can
+requests, pushes to `dev` and `main`, `v*` tags, and manual dispatch. Only a tag push can
 publish. Tags use `vMAJOR.MINOR.PATCH`, optionally with a prerelease suffix.
 
-For an up-to-date, same-repository pull request, GitHub uses the base branch
-verifier to check a signed Git note for the exact head commit and tree. The
-signature must be from an enrolled workstation, less than 24 hours old, and
-cover the current suite, baselines, installation, correctness and all timings.
-See [contributor setup](../../CONTRIBUTING.md#trust-and-performance).
+## Release flow
 
-Missing or invalid evidence, changes to verification infrastructure, and
-branches behind the base trigger full checks. Pushes to `main`, manual runs and
-release tags always run the full suite:
+1. Develop on `dev`. When the release is ready, open a release PR from `dev`
+   to `main`. Review the changes since the last release and wait for CI.
+2. Merge the release PR and wait for the `main` checks to pass. Push the
+   version tag on that exact commit. The workflow rejects a release tag
+   unless it points to the tip of `main` when the build starts.
+3. The tag starts a fresh run. GitHub publishes its tested archives only
+   after all four platforms pass. Merge `main` back into `dev` to keep the
+   branches in sync, especially after a squash merge.
+
+For an urgent patch, branch from `main`, open a patch release PR to `main`
+and follow the same checks, tagging and merge back into `dev`. This keeps
+unfinished work out of the patch.
+
+## Checks
+
+Every run executes the full suite in GitHub Actions:
 
 1. Rebuild the worker and run `make test` with an explicit JDK 25 and again with
    the managed JDK. Verify the Gson application with `moka run bench --gson`.
@@ -41,7 +50,7 @@ The [benchmark](../onboarding/speed.py) runs each side serially, alternating
 which goes first. It discards ten warmup pairs and compares medians across
 60 measured pairs. Each row also reports the middle 50% of timings so you can
 see how much they vary on the runner. If **any** candidate median exceeds **1.15 times** its own
-baseline on any target, publication stops unless a signed exception applies.
+baseline on any target, publication stops unless an approved exception applies.
 There is no averaging across
 platforms or workflows. The 14 measurements cover scaffolding, cached builds,
 edited and fresh builds, lint, tests, first HTTP GET and JSON POST, and warm
@@ -63,29 +72,25 @@ approver and expiry date using the commented example in the policy. Both caps
 apply. The exception stops applying at 00:00 UTC on the expiry date.
 
 Changing the reference also requires approval. Set `approved_by` at the top
-level for that change. A human maintainer reviews the whole file and signs it
-with a separate Ed25519 policy key:
+level for that change. A human maintainer reviews the whole file and records
+its SHA-256 digest in the GitHub Actions repository variable
+`MOKA_APPROVED_POLICY_SHA256`. The default policy needs no variable.
 
 ```sh
-ssh-keygen -Y sign -f /path/to/policy-key -n moka-performance-policy project/verification/performance.toml
+shasum -a 256 project/verification/performance.toml
 ```
 
-Commit `performance.toml.sig` alongside the policy. Configure `MOKA_POLICY_SIGNERS`
-in GitHub Actions repository variables and the local environment with the public
-key in OpenSSH allowed-signers format (`maintainer-name ssh-ed25519 …`).
-Use the same approver name for the entire file. Workstation enrollment alone
-grants no policy authority. Pull requests are tested against the base policy;
-land an approved policy change separately before a change that needs it.
+CI validates the proposed policy but measures pull requests against the base
+branch policy. Land any policy change separately. When replacing an existing
+approval, list both digests on separate lines until the change lands, then
+remove the old digest. An approved policy still requires all benchmarks to run.
 
 ## Local reproduction
 
-For day-to-day work, `make verify` reuses the managed JDK and tests the host
-archive. It runs four warmup pairs followed by 60 measured pairs for scaffolding
-and cached builds and 12 for other workflows. `make perf` runs just the
-installation and timing checks. Run `make test-verification` to test the
-gate, policy and signatures without downloading anything.
+Run `make test-gate` to test the gate without downloading anything. If the
+policy requires approval, export the same digest as in GitHub Actions.
 
-To reproduce the release checks, use Go 1.24+, Python 3.11+, OpenSSH, Git, authenticated `gh`,
+To reproduce the release checks, use Go 1.24+, Python 3.11+, Git, authenticated `gh`,
 `curl`, `tar`, and a JDK 21 for the compatibility test. The command uses
 `JAVA_HOME` for that JDK unless you supply `JAVA21_HOME`. To rebuild the Java
 worker from source, supply a JDK 25 through `MOKA_JAVA_HOME` or `PATH`.

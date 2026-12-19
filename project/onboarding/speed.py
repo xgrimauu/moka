@@ -194,18 +194,15 @@ class Version:
         return {f"{app} {task}": self.run(path, task)}
 
 
-def compare(versions, samples, *, warmups=4, show_spread=False, evaluate=None, short_samples=None):
+def compare(versions, samples, *, warmups=4, show_spread=False, evaluate=None):
     failed = False
-    if short_samples and short_samples != samples:
-        print(f"Scaffolding and cached builds use {short_samples} pairs")
     print(f"Median ms ({samples} pairs, {warmups} warmups)    baseline  candidate    change")
     for app, tasks in [("hello", ["new"]), ("basic", ["build", "test", "edit"]),
                        ("web", ["build", "fresh", "lint", "test", "http"]),
                        ("json", ["build", "fresh", "test", "http"])]:
         for task in tasks:
             results = {}
-            count = short_samples if short_samples and task in ("new", "build") else samples
-            for i in range(count + warmups):
+            for i in range(samples + warmups):
                 for side in ((0, 1) if i % 2 == 0 else (1, 0)):
                     values = versions[side].sample(app, task, i)
                     if i >= warmups:
@@ -214,7 +211,7 @@ def compare(versions, samples, *, warmups=4, show_spread=False, evaluate=None, s
             if not results:
                 raise RuntimeError(f"No measurements for {app} {task}")
             for label, pair in results.items():
-                if any(len(side) != count for side in pair):
+                if any(len(side) != samples for side in pair):
                     raise RuntimeError(f"Incomplete measurements for {label}")
                 base, candidate = map(median, pair)
                 ratio = candidate / base

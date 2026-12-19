@@ -6,30 +6,28 @@ Use this guide when changing Moka's CLI, compiler worker, installer, benchmarks,
 
 Read the [manifesto](MANIFESTO.md) and find the affected component in the [repository map](#repository-map). Keep the edit, build, and test loop fast for both people and agents.
 
-From a trusted checkout on macOS or Linux, use Git, Make, Go 1.24+, Python 3.11+, OpenSSH with `ssh-keygen -Y`, `tar`, `curl` and authenticated `gh`. Run once per worktree:
+Use `dev` for day-to-day work. Start feature branches from `dev` and target `dev` with their pull requests. Reserve `main` for [releases and urgent patch releases](project/release/README.md#release-flow).
+
+Use Git, Make, Go 1.24+, Python 3.11+, `tar` and JDK 25 on macOS or Linux. Set `MOKA_JAVA_HOME` to an existing JDK 25 directory, or use the checked-in worker to bootstrap Moka's managed JDK:
 
 ```sh
-make setup
+go build -C cli -o moka .
+./cli/moka setup
+./cli/moka version
 ```
 
-This provisions the pinned JDK 25, caches release binaries and the web fixture, and installs `.githooks` for this worktree. Setup asks OpenSSH to create a dedicated local Ed25519 key under `~/.moka/verification/` unless you supply `MOKA_SIGNING_KEY` pointing at a key with a `.pub` file or an agent-backed `.pub` file. Use a passphrase. Share only the **public** signer line printed by setup with a maintainer. Setup cannot grant trust on GitHub.
-
-For iterative development, use `make build` and `./cli/moka` to exercise this checkout. Rebuilding the worker requires `javac` and `jar` on `PATH` or a JDK 25 directory in `MOKA_JAVA_HOME`. `make verify` supplies these tools from the managed JDK. `make install` and `make link` both replace the user's installed command and are optional.
+For iterative development, use `make build` and `./cli/moka` to exercise this checkout. Rebuilding the worker requires `javac` and `jar` on `PATH` or `MOKA_JAVA_HOME` set to the JDK directory printed by `./cli/moka version`. `make install` and `make link` both replace the user's installed command and are optional.
 
 ## Before submitting
 
-1. Add a regression test for behavior changes. Run focused tests while iterating. `make test` runs Go vet, Go race tests, worker lint and worker tests. `make perf` exercises the packaged CLI and benchmarks. It clears the current tree's cached result and leaves signing to `make verify`.
-2. Update CLI help and examples for user-facing changes. Verify affected links and examples. The commit hook checks staged whitespace, Go formatting, and Python and shell syntax.
-3. Run `make verify`. It snapshots the working tree, including untracked files that Git would add, without changing your index. It rebuilds the worker, runs the tests, tests the host installer and compares 14 workflows serially against both baselines. The target is under one minute with warm caches.
-4. Push normally. The hook checks each outgoing commit tip in isolation, regardless of unstaged edits. It reuses a signed result for the same tree, toolchain, suite and baselines for up to 24 hours. An unmatched tip requires a fresh pass. A failure blocks the push.
+1. Add a regression test for behavior changes. Run focused tests while iterating.
+2. Update CLI help and examples for user-facing changes. Check affected links, Go formatting and `git diff --check`.
+3. Run `make verify` for Go vet, race tests, worker lint and tests, and the performance gate's unit tests.
+4. Push to `dev` or open a pull request. GitHub Actions builds the CLI and runs [release checks](project/release/README.md) on all four platforms.
 
-## Trust and performance
+## Performance
 
-Pushes to `origin` send signed results as Git notes under `refs/notes/moka-verification` before updating the branch. The notes contain commit and tree IDs, tool versions, timestamps, workflow medians and a signature. Notes are public on a public remote and travel separately, so even a failed branch push or `git push --dry-run` can publish a note. Use `make verify` for a local-only check.
-
-A maintainer can enroll a trusted workstation's public signer line in the `MOKA_VERIFICATION_SIGNERS` GitHub Actions repository variable (one `moka ssh-ed25519 …` line per key). A signature identifies the signer. Trust only machines authorized to attest that checks ran.
-
-GitHub verifies same-repository pull requests against the base branch's code and keys configured by maintainers. Changes to verification infrastructure, stale branches, forks, missing or invalid evidence, and release tags get [independent cloud checks](project/release/README.md). Local evidence never grants review approval or permission to publish.
+CI measures each workflow against the latest stable Moka release and the long-term reference. Use `make release-check` to reproduce the measurements on the host platform.
 
 If any workflow exceeds either baseline by more than 15%, fix or revert the regression. Report its baseline, candidate median and percentage change. Agents may propose an exception with evidence. **Only a human maintainer** can authorize an exception or change the long-term reference. Keep benchmarks and thresholds intact. See [policy approval](project/release/README.md#policy-approval).
 

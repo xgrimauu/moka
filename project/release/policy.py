@@ -1,5 +1,6 @@
-"""Shared policy for local checks, signed evidence and independent release tests."""
+"""Performance limits for the release matrix."""
 
+import hashlib
 import math
 import os
 import re
@@ -7,9 +8,7 @@ import tomllib
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-import signatures
-
-POLICY = Path(__file__).with_name("performance.toml")
+POLICY = Path(__file__).resolve().parents[1] / "verification/performance.toml"
 TARGETS = {"linux_arm64", "linux_amd64", "darwin_arm64", "darwin_amd64"}
 WORKFLOWS = {
     "new hello", "basic build", "basic test", "basic edit build",
@@ -48,16 +47,12 @@ def load(path=POLICY):
                 and item["reason"].strip() and type(item["issue"]) is int and item["issue"] > 0
                 and positive(item["maximum_overhead_ms"]) and positive(item["maximum_regression"]),
                 f"Exception needs approval, evidence, expiry and both limits: {key}")
+    if policy["reference"] != "v0.4.0":
+        require(policy.get("approved_by", "").strip(), "Reference change needs an approver")
     if seen or policy["reference"] != "v0.4.0":
-        # A contributor's verification identity cannot grant an exception.
-        approval = path.with_suffix(".toml.sig")
-        require(approval.is_file(), "A maintainer must sign the performance policy")
-        reviewers = {item["approved_by"] for item in policy.get("exception", [])}
-        if policy["reference"] != "v0.4.0":
-            reviewers.add(policy["approved_by"])
-        require(len(reviewers) == 1, "The whole policy needs a single approver")
-        signatures.verify(raw, approval.read_text(), os.environ.get("MOKA_POLICY_SIGNERS", ""),
-                          reviewers.pop(), "moka-performance-policy")
+        approved = os.environ.get("MOKA_APPROVED_POLICY_SHA256", "").split()
+        require(hashlib.sha256(raw).hexdigest() in approved,
+                "A maintainer must approve this exact performance policy in GitHub Actions")
     return policy
 
 
@@ -78,12 +73,3 @@ def passes(policy, target, tag, label, base, current):
             print(f"EXCEPTION #{item['issue']} for {label} until {item['expires']}: {item['reason']}")
             return True
     return False
-
-
-def check_results(policy, target, latest, results):
-    require(target in TARGETS, "Unknown platform")
-    require(set(results) == set(baselines(policy, latest)), "Missing or unexpected baselines")
-    for tag, rows in results.items():
-        require(set(rows) == WORKFLOWS, f"Incomplete workflow results for {tag}")
-        for label, (base, current) in rows.items():
-            require(passes(policy, target, tag, label, base, current), f"Regression: {label} vs {tag}")
