@@ -20,7 +20,8 @@ from speed import Version, compare, expired
 
 WEB_COMMIT = "7a81b5338e69454ed932471a07f91732f17eefea"  # moka-web v0.3.0
 REPO = "https://github.com/xgrimauu/moka"
-SAMPLES = 18
+SAMPLES = 60
+WARMUPS = 10
 
 
 def require(condition, message):
@@ -178,7 +179,7 @@ def main():
         # The HTTP samples launch the packaged JAR via JAVA_HOME.
         current = Version(new, candidate, web, None, cleanup,
                           env=dict(PATH=env["PATH"], JAVA_HOME=str(jdk)))
-        return compare([base, current], SAMPLES)
+        return compare([base, current], SAMPLES, warmups=WARMUPS, show_spread=True)
 
 
 if __name__ == "__main__":

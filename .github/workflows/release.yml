@@ -86,7 +86,7 @@ jobs:
           - {runner: macos-15, target: darwin_arm64}
           - {runner: macos-15-intel, target: darwin_amd64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with:

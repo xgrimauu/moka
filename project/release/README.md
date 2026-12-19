@@ -26,8 +26,9 @@ publish. Tags use `vMAJOR.MINOR.PATCH`, optionally with a prerelease suffix.
 ## What blocks a release?
 
 The [benchmark](../onboarding/speed.py) runs each side serially, alternating
-which goes first. It discards four warmup pairs and compares medians across
-18 measured pairs. If **any** candidate median exceeds **1.15 times** its own
+which goes first. It discards ten warmup pairs and compares medians across
+60 measured pairs. Each row also reports the middle 50% of timings so you can
+see how much they vary on the runner. If **any** candidate median exceeds **1.15 times** its own
 baseline on any target, publication stops. There is no averaging across
 platforms or workflows. The 14 measurements cover scaffolding, cached builds,
 edited and fresh builds, lint, tests, first HTTP GET and JSON POST, and warm

@@ -9,7 +9,7 @@ import subprocess
 from contextlib import ExitStack, closing, contextmanager, suppress
 from http.client import HTTPConnection
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from zipfile import ZipFile
@@ -192,18 +192,18 @@ class Version:
         return {f"{app} {task}": self.run(path, task)}
 
 
-def compare(versions, samples):
+def compare(versions, samples, *, warmups=4, show_spread=False):
     failed = False
-    print(f"Median ms ({samples} pairs, 4 warmups)    baseline  candidate    change")
+    print(f"Median ms ({samples} pairs, {warmups} warmups)    baseline  candidate    change")
     for app, tasks in [("hello", ["new"]), ("basic", ["build", "test", "edit"]),
                        ("web", ["build", "fresh", "lint", "test", "http"]),
                        ("json", ["build", "fresh", "test", "http"])]:
         for task in tasks:
             results = {}
-            for i in range(samples + 4):
+            for i in range(samples + warmups):
                 for side in ((0, 1) if i % 2 == 0 else (1, 0)):
                     values = versions[side].sample(app, task, i)
-                    if i >= 4:
+                    if i >= warmups:
                         for label, seconds in values.items():
                             results.setdefault(label, ([], []))[side].append(seconds * 1000)
             if not results:
@@ -217,6 +217,12 @@ def compare(versions, samples):
                 failed |= slow
                 print(f"{label:33} {base:9.3f} {candidate:10.3f} {ratio-1:+9.2%}"
                       + (" FAIL" if slow else ""), flush=True)
+                if show_spread:
+                    ranges = []
+                    for side in pair:
+                        low, _, high = quantiles(side, method="inclusive")
+                        ranges.append(f"{low:.3f}–{high:.3f}")
+                    print(f"  middle 50% (ms): baseline {ranges[0]}, candidate {ranges[1]}")
     return int(failed)
 
 
