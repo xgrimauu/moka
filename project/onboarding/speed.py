@@ -9,7 +9,7 @@ import subprocess
 from contextlib import ExitStack, closing, contextmanager, suppress
 from http.client import HTTPConnection
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from zipfile import ZipFile
@@ -136,10 +136,10 @@ def http(path, env, echo):
 
 
 class Version:
-    def __init__(self, root, cli, web, codec, cleanup):
+    def __init__(self, root, cli, web, codec, cleanup, *, env=None):
         self.root = root
         self.cli = (cli / "cli/moka" if cli.is_dir() else cli).resolve(strict=True)
-        self.env = dict(os.environ, HOME=str(root), TMPDIR=str(root),
+        self.env = dict(os.environ if env is None else env, HOME=str(root), TMPDIR=str(root),
                         MOKA_CACHE_DIR=str(root / "cache"), MOKA_DAEMON_IDLE_SECONDS="300")
         fixtures(root, web, codec)
         cleanup.callback(self.run, root, "daemon", "stop")
@@ -192,27 +192,37 @@ class Version:
         return {f"{app} {task}": self.run(path, task)}
 
 
-def compare(versions, samples):
+def compare(versions, samples, *, warmups=4, show_spread=False):
     failed = False
-    print(f"Median ms ({samples} pairs, 4 warmups)    baseline  candidate    change")
+    print(f"Median ms ({samples} pairs, {warmups} warmups)    baseline  candidate    change")
     for app, tasks in [("hello", ["new"]), ("basic", ["build", "test", "edit"]),
                        ("web", ["build", "fresh", "lint", "test", "http"]),
                        ("json", ["build", "fresh", "test", "http"])]:
         for task in tasks:
             results = {}
-            for i in range(samples + 4):
+            for i in range(samples + warmups):
                 for side in ((0, 1) if i % 2 == 0 else (1, 0)):
                     values = versions[side].sample(app, task, i)
-                    if i >= 4:
+                    if i >= warmups:
                         for label, seconds in values.items():
                             results.setdefault(label, ([], []))[side].append(seconds * 1000)
+            if not results:
+                raise RuntimeError(f"No measurements for {app} {task}")
             for label, pair in results.items():
+                if any(len(side) != samples for side in pair):
+                    raise RuntimeError(f"Incomplete measurements for {label}")
                 base, candidate = map(median, pair)
                 ratio = candidate / base
                 slow = ratio > 1.15
                 failed |= slow
                 print(f"{label:33} {base:9.3f} {candidate:10.3f} {ratio-1:+9.2%}"
                       + (" FAIL" if slow else ""), flush=True)
+                if show_spread:
+                    ranges = []
+                    for side in pair:
+                        low, _, high = quantiles(side, method="inclusive")
+                        ranges.append(f"{low:.3f}–{high:.3f}")
+                    print(f"  middle 50% (ms): baseline {ranges[0]}, candidate {ranges[1]}")
     return int(failed)
 
 

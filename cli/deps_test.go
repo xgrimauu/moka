@@ -133,7 +133,7 @@ public class Main {
 		t.Fatalf("flat moka build failed: %s", errOut)
 	}
 	jarPath := filepath.Join(projectDir, "flatapp.jar")
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ public final class Json {
 	if err := os.WriteFile(movedJar, jarBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	jdk, _ := detectJDK(cacheDir)
+	jdk, _ := detectJDK()
 	jarOut, err := exec.Command(jdk.Java, "-jar", movedJar).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(jarOut)) != `{"author": "John Doe"}` {
 		t.Fatalf("standalone fat jar failed: err=%v out=%q", err, jarOut)
@@ -350,7 +350,7 @@ public class Main {
 
 func TestMavenTransitiveLockReflectionAndFatJarServices(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +644,7 @@ wildcard-import = "off"
 
 func TestAnnotationProcessorsBuildRunLintAndExclusion(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -842,7 +842,7 @@ public class Main {
 
 func TestResourcesParametersSpringFatJarAndPomOnlyMaven(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1115,7 +1115,7 @@ func TestMavenUserAgentRetry429AndCoordCache(t *testing.T) {
 	t.Cleanup(func() { mavenRetryBaseDelay = origDelay })
 
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1227,7 +1227,7 @@ func TestCompareVersionsPreReleaseAndQualifiers(t *testing.T) {
 
 func TestMavenExclusionsDoNotBlockUnexcludedPath(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}

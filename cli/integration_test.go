@@ -128,7 +128,7 @@ func assertProcessExited(t *testing.T, pid int) {
 
 func TestIntegrationInitBuildRunExecutableFatJar(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -242,7 +242,7 @@ public class Main {
 
 func TestIntegrationLocalAndGitSourceDepsWithLockfile(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -419,7 +419,7 @@ public class Main {
 
 func TestIntegrationMavenTransitiveBOMAndResourceMerging(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -673,7 +673,7 @@ public class Main {
 
 func TestIntegrationAnnotationProcessorIsolation(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -865,7 +865,7 @@ public class LeakAttempt { Class<?> c = ValueProcessor.class; }
 
 func TestIntegrationIncrementalEditABICascadeAndCache(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -1059,7 +1059,7 @@ public class Main {
 
 func TestIntegrationLintStrictFileAndJson(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -1234,7 +1234,7 @@ unchecked = "off"
 
 func TestIntegrationTestLifecycleStage1AndResources(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -1408,7 +1408,7 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 	if err := probeUnixSockets(cacheDir); err != nil {
 		t.Skipf("Unix sockets unavailable in test environment: %v", err)
 	}
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}

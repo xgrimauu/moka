@@ -31,7 +31,7 @@ func TestWorkerProtocolRoundTrip(t *testing.T) {
 
 func TestStdioWorkerWarmCompilesAndErrorRecovery(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestSocketDaemonEndToEndWhenAllowed(t *testing.T) {
 		t.Skipf("skipping Unix socket daemon test in restricted environment: %v", err)
 	}
 
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}

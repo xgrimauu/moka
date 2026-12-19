@@ -50,7 +50,7 @@ The goal is fast feedback on every edit, build, and test across the toolchain an
 ## Repository map
 
 - `Makefile` builds the precompiled `--release 17` Java worker JAR into `cli/worker/moka-worker.jar`, builds `cli/moka`, runs Go and Java worker tests via `make test`, copies the binary to `~/.local/bin/moka` via `make install`, symlinks `cli/moka` via `make link`, and runs benchmarks.
-- `.github/workflows/release.yml` rebuilds `moka-worker.jar`, runs `make test`, cross-compiles static macOS and Linux binaries on `v*` tags with `mokaVersion` stamped via `-ldflags`, generates `checksums.txt`, and publishes GitHub Releases.
+- `.github/workflows/release.yml` rebuilds the worker, runs `make test` with managed and explicit JDKs, verifies Gson against Gradle, and tests the packaged CLI on all four targets. Only tag pushes can publish, after every platform passes the per-workflow 15% regression limit. See [release checks](project/release/README.md).
 - `install.sh` downloads the matching GitHub Release tarball, verifies its SHA-256 checksum, and installs `moka` to `~/.local/bin/moka`.
 - `worker/` is a flat `--release 17` `moka` project containing `worker/src/main/worker/{MokaWorker,LintRunner,LintDiagnostic,ImportChecks}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
 - `cli/` contains the Go module, the embedded precompiled `cli/worker/moka-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/moka`.
@@ -60,7 +60,7 @@ The goal is fast feedback on every edit, build, and test across the toolchain an
 - `cli/manifest.go` reads and writes `moka.toml` and TOML `moka.lock` with `github.com/pelletier/go-toml/v2`, preserves comments on `moka add`, rejects unknown manifest keys, and computes remote dependency hashes so unchanged manifests skip resolution.
 - `cli/deps.go` resolves and compiles local source folders, local JARs, Git source repositories, Maven runtime dependencies, and separate JSR-269 annotation processors with Minimal Version Selection, cycle detection, and SHA-256 verification.
 - `cli/maven.go` parses Maven Central POM XML files, parent POM chains, properties, `<dependencyManagement>`, BOM imports, and exclusions, and downloads JARs in parallel.
-- `cli/jdk.go` resolves `MOKA_JAVA_HOME`, `JAVA_HOME`, or `PATH` and reads the JDK `release` file.
+- `cli/setup.go` provisions the pinned Temurin 25 JDK at install time. `cli/jdk.go` reads the `release` file from `MOKA_JAVA_HOME` or the managed JDK. Run `./cli/moka setup` before local tests unless you set the override.
 - `cli/compiler.go` discovers single `.java` files, `src/main` trees, or `src/test` trees, checks the cache, invokes `MokaWorker` or direct `javac` with classpaths and processor flags, inspects emitted classes, and commits cache entries.
 - `cli/incremental.go` tracks per-class bytecode ABI hashes and class dependency graphs so method-body edits recompile only the edited file and public signature edits recompile only affected dependents.
 - `cli/integration_test.go` holds offline end-to-end CLI integration tests covering `init`, `add`, `sync`, `deps`, `run`, `build`, `test`, `lint`, `daemon`, `clean`, Maven BOM and resource merging, annotation processor isolation, and incremental ABI cascades.

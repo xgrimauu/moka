@@ -6,7 +6,9 @@ This guide overrides those reflexes so you write fast, idiomatic Java 25 code fo
 
 ## Installing `moka`
 
-If `moka` is missing or doesn't recognize `moka new`, [install the current release](../README.md#quick-start). Before creating a project, check that `moka version` reports JDK 25. On Linux, set `MOKA_JAVA_HOME` to your JDK 25 directory. On macOS:
+Check `moka version` for JDK 25. In the [managed JDK prototype](../README.md#quick-start), the installer runs `moka setup`. Run it yourself for a standalone binary, or use `moka setup --offline` to check readiness. Use `moka run app.jar` to launch a packaged app. Leave `MOKA_JAVA_HOME` unset unless you need a specific JDK 25.
+
+The [published v0.4.0 release](../README.md#published-release) requires an existing JDK 25. On Linux, set `MOKA_JAVA_HOME` to its directory. On macOS:
 
 ```sh
 export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"

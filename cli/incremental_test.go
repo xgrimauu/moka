@@ -9,7 +9,7 @@ import (
 
 func TestIncrementalMethodBodyEditCompilesOnlyOneFile(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ public class Greeter {
 
 func TestIncrementalABIChangePropagatesToDependents(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ public class Main {
 
 func TestIncrementalCompileTimeConstantRecompilesCallers(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ public class Constants {
 
 func TestIncrementalFileDeletionFallsBackSoundly(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ public class Other {}
 
 func TestIncrementalFlatLayoutWithoutPackageDirs(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestExtractJavaPackage(t *testing.T) {
 
 func TestIncrementalWithAnnotationProcessor(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
