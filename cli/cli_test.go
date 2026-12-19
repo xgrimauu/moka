@@ -15,7 +15,7 @@ func execCLI(t *testing.T, cacheDir string, stdin string, args ...string) (int, 
 	t.Helper()
 	t.Setenv("MOKA_CACHE_DIR", cacheDir)
 	t.Cleanup(func() {
-		if jdk, err := detectJDK(cacheDir); err == nil {
+		if jdk, err := detectJDK(); err == nil {
 			_, _ = stopDaemon(jdk, cacheDir)
 		}
 	})
@@ -307,7 +307,7 @@ func TestCLIRunErrors(t *testing.T) {
 func TestCLIBuildJarAndClassesDir(t *testing.T) {
 	cacheDir := t.TempDir()
 	workDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -400,7 +400,8 @@ func TestCLICommandHelp(t *testing.T) {
 		want          []string
 	}{
 		{"add", "[flags] <path|repo@ref|group:artifact:version>", []string{"moka add github.com/xgrimauu/moka-web@", "moka add --name moka-web ../moka-web\n", "moka add --test ", "--processor"}},
-		{"run", "[flags] [file.java|dir] [args...]", []string{"moka run Hello.java world", "--jvm-arg", "--main"}},
+		{"run", "[flags] [file.java|app.jar|dir] [args...]", []string{"moka run Hello.java world", "moka run app.jar", "--jvm-arg", "--main"}},
+		{"setup", "[--offline]", []string{"MOKA_JAVA_HOME", "--offline"}},
 		{"build", "[flags] [file.java|dir]", []string{"moka build -o", "-o <path>", "--release"}},
 		{"test", "[flags] [dir]", []string{"src/test", "void test*()", "moka test --filter", "--json", "--timing"}},
 		{"lint", "[flags] [file.java|dir]", []string{"moka lint --file", "--strict"}},
@@ -552,7 +553,7 @@ func TestCLIBuildDefaultOutputReleaseAndUTF8(t *testing.T) {
 func TestCLIMultiFileDirectoryBuildAndRun(t *testing.T) {
 	cacheDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "myservice")
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}

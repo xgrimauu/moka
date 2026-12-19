@@ -51,6 +51,24 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 
 ## Quick start
 
+**Managed JDK prototype (this branch only).** From the checkout root, use Go 1.24+ and `tar` on macOS or glibc Linux (ARM64 or x86-64). The compiler worker is already in the checkout. To try the prototype in a subshell without replacing your installed CLI:
+
+```sh
+(
+  unset MOKA_JAVA_HOME
+  go build -C cli -o moka . &&
+  ./cli/moka setup &&
+  ./cli/moka new hello &&
+  ./cli/moka run hello &&
+  ./cli/moka build -o hello.jar hello &&
+  ./cli/moka run hello.jar
+)
+```
+
+`moka setup` downloads a full Temurin 25.0.5.1+2 JDK (120–142 MB) from Eclipse Adoptium, verifies its SHA-256, and checks both launchers. It reuses the same installation under `~/.moka/toolchains` on later runs. `moka setup --offline` checks readiness without downloading. `moka clean --all` keeps the JDK. The prototype installer runs setup before replacing the CLI. Builds never download a JDK.
+
+### Published release
+
 Install [Moka v0.4.0](https://github.com/xgrimauu/moka/releases/tag/v0.4.0) on macOS or Linux. Builds require JDK 25. If your default JDK differs, set `MOKA_JAVA_HOME` to your JDK 25 directory first. On macOS, use `export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"`.
 
 ```sh
@@ -156,7 +174,7 @@ Every remote dependency is pinned by commit or URL and SHA-256 in `moka.lock`. `
 
 ## How it stays fast
 
-- Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. It never spawns `javac -version`.
+- Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. Only setup runs `javac -version`.
 - Compilation and linting run inside a small persistent Java worker over a Unix domain socket, capped at 128 megabytes of heap with automatic idle shutdown. You never pay cold `javac` startup on every edit.
 - Incremental compilation hashes each class's public bytecode ABI and tracks class dependencies in Go. Method-body edits recompile only the edited file, while public signature changes recompile only affected dependents.
 - `moka test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
@@ -270,12 +288,13 @@ Planned features:
 - [docs/agents.md](docs/agents.md) gives coding agents concrete rules and examples for writing idiomatic `moka` code without falling back to Gradle, Spring Boot, or Lombok habits.
 - [docs/testing.md](docs/testing.md) explains how `moka test` discovers, compiles, caches, filters, and runs both plain Stage 1 tests and JUnit 5 suites.
 - [docs/benchmarks.md](docs/benchmarks.md) lists all local benchmark numbers and methodology for both `bench/` and the local JDK 25 service comparison.
+- [Release checks](project/release/README.md) cover installation and enforce a 15% slowdown limit per workflow against the latest stable Moka release.
 
 ## Requirements and environment
 
-`moka` requires JDK 25. Check the selected JDK with `moka version`. On macOS, use `export MOKA_JAVA_HOME=$(/usr/libexec/java_home -v 25)` to select it for Moka alone. Both `new` and `init` default to `java = 25`. Use `--java` to target an older Java release with the JDK 25 compiler.
+`moka` requires JDK 25. Check its location and version with `moka version`. Both `new` and `init` default to `java = 25`. Use `--java` to target an older Java release with the JDK 25 compiler.
 
-- `MOKA_JAVA_HOME` overrides `JAVA_HOME` and `PATH` for JDK discovery.
+- In the prototype, set `MOKA_JAVA_HOME` to an existing JDK 25 directory during installation and use to skip the managed JDK. Moka ignores `JAVA_HOME` and `PATH` when selecting Java. To switch back, unset the override and run `moka setup`.
 - `MOKA_CACHE_DIR` overrides the cache directory.
 - `MOKA_MAVEN_REPO` overrides the Maven repository URL. The default is Maven Central.
 - `MOKA_DAEMON_IDLE_SECONDS` sets the worker idle timeout in seconds. The default is 300.

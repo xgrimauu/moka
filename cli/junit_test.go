@@ -93,7 +93,7 @@ class PlainStageOneTest {
 }
 `)
 
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ class PlainStageOneTest {
 
 func TestTestMavenScopeIsolationLockfileAndCompanions(t *testing.T) {
 	cacheDir := t.TempDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatal(err)
 	}

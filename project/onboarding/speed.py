@@ -136,10 +136,10 @@ def http(path, env, echo):
 
 
 class Version:
-    def __init__(self, root, cli, web, codec, cleanup):
+    def __init__(self, root, cli, web, codec, cleanup, *, env=None):
         self.root = root
         self.cli = (cli / "cli/moka" if cli.is_dir() else cli).resolve(strict=True)
-        self.env = dict(os.environ, HOME=str(root), TMPDIR=str(root),
+        self.env = dict(os.environ if env is None else env, HOME=str(root), TMPDIR=str(root),
                         MOKA_CACHE_DIR=str(root / "cache"), MOKA_DAEMON_IDLE_SECONDS="300")
         fixtures(root, web, codec)
         cleanup.callback(self.run, root, "daemon", "stop")
@@ -206,7 +206,11 @@ def compare(versions, samples):
                     if i >= 4:
                         for label, seconds in values.items():
                             results.setdefault(label, ([], []))[side].append(seconds * 1000)
+            if not results:
+                raise RuntimeError(f"No measurements for {app} {task}")
             for label, pair in results.items():
+                if any(len(side) != samples for side in pair):
+                    raise RuntimeError(f"Incomplete measurements for {label}")
                 base, candidate = map(median, pair)
                 ratio = candidate / base
                 slow = ratio > 1.15

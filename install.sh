@@ -63,7 +63,9 @@ ARCHIVE="moka_${VERSION}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMPDIR_MOKA="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR_MOKA"' EXIT INT TERM
+trap 'rm -rf "$TMPDIR_MOKA"; if [ -n "${STAGED_BIN:-}" ]; then rm -f "$STAGED_BIN"; fi' EXIT
+STAGED_BIN=""
+trap 'exit 1' INT TERM
 
 echo "Downloading moka ${TAG} for ${OS}/${ARCH}..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR_MOKA}/${ARCHIVE}"
@@ -93,8 +95,14 @@ fi
 
 tar -C "${TMPDIR_MOKA}" -xzf "${TMPDIR_MOKA}/${ARCHIVE}" moka
 mkdir -p "${INSTALL_DIR}"
-rm -f "${INSTALL_DIR}/moka"
-install -m 755 "${TMPDIR_MOKA}/moka" "${INSTALL_DIR}/moka"
+STAGED_BIN="$(mktemp "${INSTALL_DIR}/.moka.XXXXXX")"
+install -m 755 "${TMPDIR_MOKA}/moka" "$STAGED_BIN"
+case "$TAG" in
+    v0.4.0) ;; # The old release predates setup.
+    *) "$STAGED_BIN" setup >/dev/null ;;
+esac
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/moka"
+STAGED_BIN=""
 
 echo "Installed $("${INSTALL_DIR}/moka" version) to ${INSTALL_DIR}/moka"
 

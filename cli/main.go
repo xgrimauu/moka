@@ -24,7 +24,7 @@ import (
 	"unicode/utf8"
 )
 
-var mokaVersion = "0.4.0"
+var mokaVersion = "0.5.0-dev"
 
 const requiredJDK = 25
 
@@ -84,6 +84,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdDaemon(args[1:], stdout, stderr)
 	case "clean":
 		return cmdClean(args[1:], stdout, stderr)
+	case "setup":
+		return cmdSetup(args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		return cmdVersion(args[1:], stdout, stderr)
 	default:
@@ -98,7 +100,8 @@ const quickstart = "moka new hello && moka run hello"
 type commandDoc struct{ name, args, summary, examples string }
 
 var commandHelp = []commandDoc{
-	{"run", "[flags] [file.java|dir] [args...]", "Run a file or project (default: current directory). Arguments after the target go to main.", "moka run Hello.java world"},
+	{"run", "[flags] [file.java|app.jar|dir] [args...]", "Run a Java source file, executable JAR, or project (default: current directory). Arguments after the target go to main.", `moka run Hello.java world
+  moka run app.jar world`},
 	{"build", "[flags] [file.java|dir]", "Build a self-contained JAR from a file or project (default: current directory).", "moka build -o app.jar ."},
 	{"test", "[flags] [dir]", "Run tests in src/test with assertions enabled. Use non-private void test*() methods or JUnit 5.", "moka test --filter EchoTest#testEcho --json"},
 	{"lint", "[flags] [file.java|dir]", "Check a Java file or project (default: current directory).", "moka lint --file src/main/Main.java --json"},
@@ -111,6 +114,7 @@ var commandHelp = []commandDoc{
 	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
 	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
 	{"clean", "[--all]", "Remove cached build outputs.", "moka clean"},
+	{"setup", "[--offline]", "Install Moka's JDK 25 or validate MOKA_JAVA_HOME.", "moka setup"},
 	{"version", "", "Show the moka version and detected JDK.", "moka version"},
 }
 
@@ -130,7 +134,7 @@ func (cmd commandDoc) usage() string {
 func printUsage(writer io.Writer) {
 	fmt.Fprintf(writer, `moka - fast Java build and run tool
 
-Quickstart (requires JDK %d):
+Quickstart (installer sets up JDK %d):
   %s
 
 Usage:
@@ -187,12 +191,15 @@ func resolveToolchain() (string, JDK, error) {
 	if err != nil {
 		return "", JDK{}, err
 	}
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err == nil && jdk.MajorVersion != requiredJDK {
 		err = fmt.Errorf("found %s at %s", jdk.Version, jdk.Home)
 	}
 	if err != nil {
-		hint := fmt.Sprintf("set MOKA_JAVA_HOME to the path of a JDK %d installation", requiredJDK)
+		if !hasJavaOverride() {
+			return "", JDK{}, fmt.Errorf("run `moka setup` for JDK %d: %w", requiredJDK, err)
+		}
+		hint := fmt.Sprintf("unset MOKA_JAVA_HOME and run `moka setup`, or set MOKA_JAVA_HOME to the path of a JDK %d installation", requiredJDK)
 		if runtime.GOOS == "darwin" {
 			hint += fmt.Sprintf("\nOn macOS, if installed:\n  export MOKA_JAVA_HOME=\"$(/usr/libexec/java_home -F -v %d)\"", requiredJDK)
 		}
@@ -300,6 +307,26 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	javaArgs := make([]string, 0, len(jvmArgs)+len(programArgs)+4)
+	if options.EnablePreview {
+		javaArgs = append(javaArgs, "--enable-preview")
+	}
+	javaArgs = append(javaArgs, jvmArgs...)
+	if strings.HasSuffix(targetPath, ".jar") && !isExistingDir(targetPath) {
+		javaArgs = append(javaArgs, "-jar", targetPath)
+		javaArgs = append(javaArgs, programArgs...)
+		runStart := time.Now()
+		exitCode, err := execJava(jdk.Java, javaArgs, stdin, stdout, stderr)
+		if showTiming {
+			fmt.Fprintf(stderr, "moka: run %s, total %s\n", formatDuration(time.Since(runStart)), formatDuration(time.Since(totalStart)))
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "moka run: %v\n", err)
+			return 1
+		}
+		return exitCode
+	}
+
 	_, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, targetPath, &options, &explicitMain)
 	if err != nil {
 		printCompileError(stderr, "run", err)
@@ -327,11 +354,6 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		runClasspath = append(runClasspath, mainResourcesDir)
 	}
 	runClasspath = append(runClasspath, deps.Classpaths()...)
-	javaArgs := make([]string, 0, len(jvmArgs)+len(programArgs)+4)
-	if options.EnablePreview {
-		javaArgs = append(javaArgs, "--enable-preview")
-	}
-	javaArgs = append(javaArgs, jvmArgs...)
 	javaArgs = append(javaArgs, "-cp", strings.Join(runClasspath, string(os.PathListSeparator)), mainClass)
 	javaArgs = append(javaArgs, programArgs...)
 
@@ -1055,7 +1077,7 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
-	if jdk, err := detectJDK(cacheDir); err == nil {
+	if jdk, err := detectJDK(); err == nil {
 		_, _ = stopDaemon(jdk, cacheDir)
 	}
 	subdirs := []string{"builds", "incremental", "worker", "tmp"}
@@ -1081,14 +1103,21 @@ func cmdVersion(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "moka version: unexpected arguments")
 		return 2
 	}
-	cacheDir, _ := resolveCacheDir()
-	jdk, err := detectJDK(cacheDir)
+	jdk, err := detectJDK()
 	if err != nil {
-		fmt.Fprintf(stdout, "moka %s (no JDK detected)\n", mokaVersion)
+		fmt.Fprintf(stdout, "moka %s (no JDK detected; run `moka setup`)\n", mokaVersion)
 		return 0
 	}
-	fmt.Fprintf(stdout, "moka %s (jdk %s at %s)\n", mokaVersion, jdk.Version, jdk.Home)
+	printVersion(stdout, jdk)
 	return 0
+}
+
+func printVersion(stdout io.Writer, jdk JDK) {
+	source := "managed"
+	if hasJavaOverride() {
+		source = "MOKA_JAVA_HOME"
+	}
+	fmt.Fprintf(stdout, "moka %s (jdk %s at %s, %s)\n", mokaVersion, jdk.Version, jdk.Home, source)
 }
 
 func execJava(javaBin string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {

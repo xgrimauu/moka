@@ -1,12 +1,12 @@
-JAVAC ?= javac
-JAR ?= jar
+JAVAC ?= $(if $(MOKA_JAVA_HOME),"$(MOKA_JAVA_HOME)/bin/javac",javac)
+JAR ?= $(if $(MOKA_JAVA_HOME),"$(MOKA_JAVA_HOME)/bin/jar",jar)
 GO ?= go
 
 WORKER_SRCS := $(shell find worker/src/main -name '*.java' | sort)
 WORKER_JAR := cli/worker/moka-worker.jar
 MOKA_BIN := cli/moka
 
-.PHONY: all build worker test install link bench clean
+.PHONY: all build worker test install link bench release-check clean
 
 all: build
 
@@ -29,16 +29,27 @@ test: build
 	./$(MOKA_BIN) test worker
 
 install: build
-	mkdir -p $(HOME)/.local/bin
-	rm -f $(HOME)/.local/bin/moka
-	install -m 755 $(MOKA_BIN) $(HOME)/.local/bin/moka
+	./$(MOKA_BIN) setup
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 $(MOKA_BIN) "$(HOME)/.local/bin/.moka-new"
+	mv -f "$(HOME)/.local/bin/.moka-new" "$(HOME)/.local/bin/moka"
 
 link: build
-	mkdir -p $(HOME)/.local/bin
-	ln -sf $(CURDIR)/$(MOKA_BIN) $(HOME)/.local/bin/moka
+	./$(MOKA_BIN) setup
+	mkdir -p "$(HOME)/.local/bin"
+	ln -sf "$(CURDIR)/$(MOKA_BIN)" "$(HOME)/.local/bin/moka"
 
 bench: build
 	./$(MOKA_BIN) run bench
+
+JAVA21_HOME ?= $(JAVA_HOME)
+release-check: worker
+	python3 -B project/release/test_gate.py
+	@set -e; \
+	version="$$(sed -n 's/^var mokaVersion = "\(.*\)"/\1/p' cli/main.go)"; \
+	baseline="$$(gh api repos/xgrimauu/moka/releases/latest --jq .tag_name)"; \
+	sh project/release/package.sh "$$version"; \
+	python3 -Bu project/release/check.py "$$version" "$$baseline" "$(JAVA21_HOME)"
 
 clean:
 	rm -rf worker/.build $(MOKA_BIN)

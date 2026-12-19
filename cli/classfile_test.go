@@ -29,7 +29,7 @@ func compileFixture(t *testing.T, jdk JDK, fileName, source string, extraArgs ..
 }
 
 func TestFindMainClassesComplexBytecode(t *testing.T) {
-	jdk, err := detectJDK(t.TempDir())
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -72,7 +72,7 @@ public class App {
 }
 
 func TestFindMainClassesNonPublicAndFilenameMismatch(t *testing.T) {
-	jdk, err := detectJDK(t.TempDir())
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestParseClassFileErrors(t *testing.T) {
 }
 
 func TestFindTestMethodsDiscoveryRules(t *testing.T) {
-	jdk, err := detectJDK(t.TempDir())
+	jdk, err := detectJDK()
 	if err != nil {
 		t.Fatalf("detectJDK: %v", err)
 	}
