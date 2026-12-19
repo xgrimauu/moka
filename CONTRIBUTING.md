@@ -78,6 +78,7 @@ If any workflow exceeds either baseline by more than 15%, fix or revert the regr
 - `worker/` is a flat `--release 17` `moka` project containing `worker/src/main/worker/{MokaWorker,LintRunner,LintDiagnostic,ImportChecks}.java` and `worker/src/test/worker/LintRunnerTest.java`. It runs `JavaCompiler` compilation and `JavacTask` plus `Trees` and `DocTrees` abstract syntax tree linting over Unix domain sockets or `--stdio`.
 - `cli/` contains the Go module, the embedded precompiled `cli/worker/moka-worker.jar`, tests, `cli/examples/Hello.java`, and the compiled binary `cli/moka`.
 - `cli/main.go` dispatches commands, including `new` and `init`, wires standard input and output, forwards `SIGINT` and `SIGTERM`, executes `java`, and packages deterministic fat JARs.
+- `cli/ide.go` writes IntelliJ project files from resolved dependencies. Keep IDE work off the normal build, run and test paths.
 - `cli/test_cmd.go` and `cli/junit_runner.go` implement `moka test` with two-stage cached compilation of `src/main` and `src/test`, Go bytecode discovery strictly in `src/test` for both Stage 1 `void test*()` methods and Stage 2 JUnit 5 classes, cached runner compilation, `-ea` execution, `--filter`, `--json`, and `--timing`.
 - `cli/lint.go` delegates linting to `MokaWorker` over Unix sockets or one-shot `--stdio`, applies `moka.toml` `[lint]` levels, filters `--file` findings, and formats plain or `--json` output.
 - `cli/manifest.go` reads and writes `moka.toml` and TOML `moka.lock` with `github.com/pelletier/go-toml/v2`, preserves comments on `moka add`, rejects unknown manifest keys, and computes remote dependency hashes so unchanged manifests skip resolution.
@@ -122,6 +123,6 @@ Run the full benchmark suite with `make bench` or select one of these commands:
 
 ## Planned stages
 
-1. Add `moka ide` project file generation for IntelliJ and VS Code from `moka.toml` and `moka.lock`.
+1. Extend `moka ide` project file generation to VS Code.
 2. Build small, focused Java libraries alongside [moka-arch](https://github.com/xgrimauu/moka-arch) and [moka-web](https://github.com/xgrimauu/moka-web).
 3. Add optional `moka build --native` integration for GraalVM Native Image on reflection-free projects.

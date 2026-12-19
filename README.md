@@ -45,7 +45,7 @@ It does not read `build.gradle` or `pom.xml` project files, it does not implemen
 - No Gradle or Maven plugin compatibility, by design.
 - `org.projectlombok:lombok` is rejected explicitly. Standard JSR-269 processors like MapStruct are supported in `[processors]`.
 - Testing supports both zero-dependency `void test*()` methods and JUnit 5 via `[test.maven]`. See [docs/testing.md](docs/testing.md) for how testing works today.
-- No IntelliJ or Eclipse import plugin yet for syncing `moka.toml` automatically.
+- IntelliJ IDEA project generation is available from this checkout. Eclipse import is still planned.
 - No remote build cache or Maven publishing command yet.
 - Developed and benchmarked on macOS and Linux. Windows is untested.
 
@@ -216,6 +216,24 @@ Measured locally on Temurin JDK 25.0.2 against a private MongoDB HTTP service no
 | Architecture check inside the JVM | 375.0 ms | 26.6 ms | 14.1x faster |
 | Daemon resident memory | 613.8 MiB | 232.0 MiB | 2.6x smaller |
 
+## IntelliJ IDEA
+
+With the development CLI, run `moka ide` in a project containing `moka.toml`,
+then open that directory in IntelliJ IDEA. If IDEA asks for a project SDK,
+select JDK 25 at the path printed by Moka. The module uses the Java release
+in the manifest, including older bytecode targets.
+
+Moka writes local files under `.idea/` using the same dependency resolution
+as `moka build`. Test dependencies stay in test scope, annotation processors
+have their own path, and source dependencies include navigation roots.
+Use `moka test` for Moka's plain Java test methods.
+
+After the first import, `moka add` and `moka sync` refresh the project.
+Rerun `moka ide` after editing `moka.toml` by hand, changing a local source
+dependency, or clearing the build cache. Normal builds do no IDE work.
+Moka preserves existing SDK settings and refuses to replace conflicting or
+edited files. Keep `.idea/` local because dependency paths are machine-specific.
+
 ## Commands
 
 Manage projects and dependencies:
@@ -230,6 +248,7 @@ moka add --processor org.mapstruct:mapstruct-processor:1.6.3
 moka deps
 moka deps --json
 moka sync
+moka ide
 ```
 
 Run and build:
@@ -279,7 +298,7 @@ Moka libraries are distributed as pinned Git source packages:
 Planned features:
 
 3. Focused packages for outbound HTTP (`moka-http`), explicit SQL, and structured logging.
-4. Editor sync (`moka ide`) will generate IntelliJ and VS Code metadata from `moka.toml` and `moka.lock` without maintaining custom editor plugins.
+4. Extend `moka ide` to VS Code.
 5. Optional GraalVM Native Image builds via `moka build --native` become straightforward once projects and libraries stay free of runtime reflection.
 
 ## Documentation

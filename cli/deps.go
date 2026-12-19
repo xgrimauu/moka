@@ -20,6 +20,7 @@ type DepInfo struct {
 	Kind           string // "local-dir", "local-jar", "git", "maven", "processor", "local-proc"
 	Spec           string
 	ClasspathEntry string
+	SourceDir      string // Project directory for navigation in source dependencies.
 	ResourcesDir   string
 	CacheToken     string
 	UsesReflection bool
@@ -465,6 +466,7 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 			Kind:           kind,
 			Spec:           spec,
 			ClasspathEntry: compileResult.ClassesDir,
+			SourceDir:      absDir,
 			ResourcesDir:   projectResourcesDir(absDir, "main"),
 			CacheToken:     "dir:" + compileResult.BuildKey,
 			UsesReflection: usesReflection,

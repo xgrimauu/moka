@@ -409,6 +409,7 @@ func TestCLICommandHelp(t *testing.T) {
 		{"init", "[flags] [path]", []string{"existing directory", "moka init .", "--name"}},
 		{"deps", "[--json] [dir]", []string{"moka deps --json", "output dependencies as JSON"}},
 		{"sync", "[dir]", []string{"moka.lock", "moka sync ."}},
+		{"ide", "[dir]", []string{"IntelliJ IDEA", "moka ide ."}},
 		{"daemon", "<start|stop|status>", []string{"moka daemon status"}},
 		{"version", "", []string{"detected JDK"}},
 		{"clean", "[--all]", []string{"--all", "downloaded dependencies"}},

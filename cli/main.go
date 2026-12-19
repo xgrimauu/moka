@@ -80,6 +80,8 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdSync(args[1:], stdout, stderr)
 	case "deps":
 		return cmdDeps(args[1:], stdout, stderr)
+	case "ide":
+		return cmdIDE(args[1:], stdout, stderr)
 	case "daemon":
 		return cmdDaemon(args[1:], stdout, stderr)
 	case "clean":
@@ -112,6 +114,7 @@ var commandHelp = []commandDoc{
   moka add --test org.junit.jupiter:junit-jupiter:5.11.4`},
 	{"sync", "[dir]", "Resolve project dependencies and refresh moka.lock.", "moka sync ."},
 	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
+	{"ide", "[dir]", "Generate or refresh IntelliJ IDEA project files from moka.toml and moka.lock.", "moka ide ."},
 	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
 	{"clean", "[--all]", "Remove cached build outputs.", "moka clean"},
 	{"setup", "[--offline]", "Install Moka's JDK 25 or validate MOKA_JAVA_HOME.", "moka setup"},
@@ -867,6 +870,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 
 	allDeps := deps.AllEntries()
 	fmt.Fprintf(stdout, "added %s (%d resolved dependencies, %d using java.lang.reflect)\n", addedLabel, len(allDeps), countReflectionDeps(allDeps))
+	refreshIDE(workingDir, manifest, deps, stderr)
 	return 0
 }
 
@@ -922,6 +926,7 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 
 	allDeps := deps.AllEntries()
 	fmt.Fprintf(stdout, "synced %d dependencies (%d using java.lang.reflect)\n", len(allDeps), countReflectionDeps(allDeps))
+	refreshIDE(projectDir, manifest, deps, stderr)
 	return 0
 }
 
