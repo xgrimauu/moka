@@ -3,7 +3,7 @@ name: Release checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -11,57 +11,10 @@ permissions:
   contents: read
 
 env:
-  MOKA_POLICY_SIGNERS: ${{ vars.MOKA_POLICY_SIGNERS }}
+  MOKA_APPROVED_POLICY_SHA256: ${{ vars.MOKA_APPROVED_POLICY_SHA256 }}
 
 jobs:
-  verification:
-    name: Verify local checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
-    outputs:
-      trusted: ${{ steps.verify.outputs.trusted }}
-    steps:
-      - name: Load the verifier from the trusted base
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MOKA_VERIFICATION_SIGNERS != ''
-        uses: actions/checkout@v6
-        continue-on-error: true
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-      - name: Check signature, Git snapshot, policy and current baseline
-        id: verify
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MOKA_VERIFICATION_SIGNERS != ''
-        continue-on-error: true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          MOKA_VERIFICATION_SIGNERS: ${{ vars.MOKA_VERIFICATION_SIGNERS }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BASE_SHA"
-          git fetch --no-tags --depth=100 origin "$HEAD_SHA" \
-            refs/notes/moka-verification:refs/notes/moka-verification
-          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
-          git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- .github .githooks Makefile \
-            project/verification project/release project/onboarding/speed.py
-          tree="$(git rev-parse "$HEAD_SHA^{tree}")"
-          latest="$(gh api repos/xgrimauu/moka/releases/latest --jq .tag_name)"
-          git notes --ref=moka-verification show "$HEAD_SHA" |
-            python3 -B project/verification/evidence.py "$HEAD_SHA" "$tree" "$latest"
-          echo "trusted=true" >> "$GITHUB_OUTPUT"
-      - name: Report validation path
-        run: |
-          if [[ "${{ steps.verify.outputs.trusted }}" == true ]]; then
-            echo 'Trusted local verification passed.' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'Running independent checks on all four targets.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
   build:
-    needs: verification
-    if: needs.verification.outputs.trusted != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -79,6 +32,11 @@ jobs:
         run: |
           version="$(sed -n 's/^var mokaVersion = "\(.*\)"/\1/p' cli/main.go)"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+            if [[ "$(git rev-parse HEAD)" != "$main" ]]; then
+              echo "::error::Release tags must point to the current main commit."
+              exit 1
+            fi
             version="${GITHUB_REF_NAME#v}"
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
@@ -96,9 +54,8 @@ jobs:
           cache-dependency-path: cli/go.sum
       - name: Rebuild worker and test both JDK selection paths
         run: |
-          make test-verification
           rm -f cli/worker/moka-worker.jar
-          MOKA_JAVA_HOME="$JAVA_HOME" make worker test
+          MOKA_JAVA_HOME="$JAVA_HOME" make verify
           MOKA_JAVA_HOME="$JAVA_HOME" ./cli/moka daemon stop
           ./cli/moka setup
           make test
@@ -162,15 +119,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          if git cat-file -e "$BASE_SHA:project/verification/performance.toml"; then
-            git show "$BASE_SHA:project/verification/performance.toml" > "$RUNNER_TEMP/performance.toml"
-            if git cat-file -e "$BASE_SHA:project/verification/performance.toml.sig"; then
-              git show "$BASE_SHA:project/verification/performance.toml.sig" > "$RUNNER_TEMP/performance.toml.sig"
-            fi
-          else
-            # Bootstrap the original policy when the base predates this file.
-            printf 'reference = "v0.4.0"\nmaximum_regression = 15\n' > "$RUNNER_TEMP/performance.toml"
-          fi
+          git show "$BASE_SHA:project/verification/performance.toml" > "$RUNNER_TEMP/performance.toml"
       - name: Test release archive and enforce 15% limit per workflow
         shell: bash
         env:

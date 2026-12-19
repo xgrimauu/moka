@@ -49,7 +49,7 @@ Code that reads top to bottom with explicit types and wiring is easier for a tea
 
 ### 7. Fast feedback for contributors
 
-Developing Moka should feel as responsive as using it. Run correctness, installation and performance checks locally. Reuse verified results for unchanged inputs. A trusted signature lets a pull request skip redundant work. Every release still gets independent certification on all supported platforms.
+Use focused tests for quick feedback during development. GitHub Actions independently builds Moka, tests installation and measures performance on all supported platforms for every pull request, push to `dev` or `main`, and release tag.
 
 Measure each workflow against both the latest stable release and a long-term reference. A sequence of small slowdowns must remain visible. Investigate any median more than 15% above either baseline. An exception requires measurements, a human decision, explicit limits and an expiry date. Agents may propose an exception; only a maintainer can approve one.
 

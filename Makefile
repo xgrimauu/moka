@@ -6,16 +6,14 @@ WORKER_SRCS := $(shell find worker/src/main -name '*.java' | sort)
 WORKER_JAR := cli/worker/moka-worker.jar
 MOKA_BIN := cli/moka
 
-.PHONY: all build worker test install link bench setup verify perf test-verification release-check clean
+.PHONY: all build worker test install link bench verify test-gate release-check clean
 
 all: build
 
-setup verify perf:
-	python3 -Bu project/verification/local.py $@
+verify: test test-gate
 
-test-verification:
+test-gate:
 	python3 -B project/release/test_gate.py
-	python3 -B project/verification/test_verification.py
 
 worker: $(WORKER_JAR)
 
@@ -50,7 +48,7 @@ bench: build
 	./$(MOKA_BIN) run bench
 
 JAVA21_HOME ?= $(JAVA_HOME)
-release-check: worker test-verification
+release-check: worker test-gate
 	@set -e; \
 	version="$$(sed -n 's/^var mokaVersion = "\(.*\)"/\1/p' cli/main.go)"; \
 	baseline="$$(gh api repos/xgrimauu/moka/releases/latest --jq .tag_name)"; \
