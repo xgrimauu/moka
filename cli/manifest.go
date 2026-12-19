@@ -40,6 +40,16 @@ type Manifest struct {
 	Lint         map[string]any    `toml:"lint,omitempty"`
 }
 
+// Builds already require exactly JDK 25. Use its native APIs for that target
+// instead of reopening ct.sym on every compile. Processors can inspect the
+// platform model, so keep their explicit release view.
+func (m *Manifest) javacRelease() string {
+	if m == nil || m.Java <= 0 || (m.Java == requiredJDK && len(m.Processors) == 0) {
+		return ""
+	}
+	return strconv.Itoa(m.Java)
+}
+
 type Lockfile struct {
 	Version      int         `toml:"version"`
 	ManifestHash string      `toml:"manifest_hash"`
