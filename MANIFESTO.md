@@ -47,6 +47,14 @@ The `moka` ecosystem favors small Java 25 libraries you can use independently:
 
 Code that reads top to bottom with explicit types and wiring is easier for a teammate to debug and for a coding agent to edit. `moka test`, `moka lint` and `moka deps` offer `--json` for scripts and agents.
 
+### 7. Fast feedback for contributors
+
+Developing Moka should feel as responsive as using it. Run correctness, installation and performance checks locally. Reuse verified results for unchanged inputs. A trusted signature lets a pull request skip redundant work. Every release still gets independent certification on all supported platforms.
+
+Measure each workflow against both the latest stable release and a long-term reference. A sequence of small slowdowns must remain visible. Investigate any median more than 15% above either baseline. An exception requires measurements, a human decision, explicit limits and an expiry date. Agents may propose an exception; only a maintainer can approve one.
+
+These are [contributor responsibilities](CONTRIBUTING.md). Applications built with Moka inherit none of the repository's verification infrastructure.
+
 ## Why this matters in practice
 
 Moving a real 469-file production MongoDB service off Gradle and Spring Boot 4 onto `moka` and plain Java 25 produced these local numbers on an Apple Silicon MacBook Pro with Temurin JDK 25:

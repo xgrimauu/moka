@@ -6,7 +6,7 @@ mkdir -p dist
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
-for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+for target in ${2:-darwin/arm64 darwin/amd64 linux/amd64 linux/arm64}; do
     os="${target%/*}"
     arch="${target#*/}"
     CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -C cli -trimpath \

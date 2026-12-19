@@ -19,6 +19,23 @@ class Timings:
 
 
 class GateTest(unittest.TestCase):
+    def test_short_commands_use_full_sample_count_locally(self):
+        counts = {}
+
+        class Short(Timings):
+            def sample(self, app, task, index):
+                counts[app, task] = index + 1
+                if task == "new":
+                    return {"hello new": 0.116}
+                return super().sample(app, task, index)
+
+        with redirect_stdout(io.StringIO()):
+            result = compare([Timings(100), Short(100)], 12, short_samples=SAMPLES)
+        self.assertEqual(counts["hello", "new"], SAMPLES + 4)
+        self.assertEqual(counts["basic", "build"], SAMPLES + 4)
+        self.assertEqual(counts["basic", "edit"], 12 + 4)
+        self.assertEqual(result, 1)
+
     def test_limit_is_inclusive(self):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(compare([Timings(100), Timings(115)], SAMPLES, warmups=WARMUPS), 0)

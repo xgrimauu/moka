@@ -10,8 +10,58 @@ on:
 permissions:
   contents: read
 
+env:
+  MOKA_POLICY_SIGNERS: ${{ vars.MOKA_POLICY_SIGNERS }}
+
 jobs:
+  verification:
+    name: Verify local checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      trusted: ${{ steps.verify.outputs.trusted }}
+    steps:
+      - name: Load the verifier from the trusted base
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MOKA_VERIFICATION_SIGNERS != ''
+        uses: actions/checkout@v6
+        continue-on-error: true
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Check signature, Git snapshot, policy and current baseline
+        id: verify
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.MOKA_VERIFICATION_SIGNERS != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MOKA_VERIFICATION_SIGNERS: ${{ vars.MOKA_VERIFICATION_SIGNERS }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git fetch --no-tags --depth=100 origin "$HEAD_SHA" \
+            refs/notes/moka-verification:refs/notes/moka-verification
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- .github .githooks Makefile \
+            project/verification project/release project/onboarding/speed.py
+          tree="$(git rev-parse "$HEAD_SHA^{tree}")"
+          latest="$(gh api repos/xgrimauu/moka/releases/latest --jq .tag_name)"
+          git notes --ref=moka-verification show "$HEAD_SHA" |
+            python3 -B project/verification/evidence.py "$HEAD_SHA" "$tree" "$latest"
+          echo "trusted=true" >> "$GITHUB_OUTPUT"
+      - name: Report validation path
+        run: |
+          if [[ "${{ steps.verify.outputs.trusted }}" == true ]]; then
+            echo 'Trusted local verification passed.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Running independent checks on all four targets.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   build:
+    needs: verification
+    if: needs.verification.outputs.trusted != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -46,7 +96,7 @@ jobs:
           cache-dependency-path: cli/go.sum
       - name: Rebuild worker and test both JDK selection paths
         run: |
-          python3 -B project/release/test_gate.py
+          make test-verification
           rm -f cli/worker/moka-worker.jar
           MOKA_JAVA_HOME="$JAVA_HOME" make worker test
           MOKA_JAVA_HOME="$JAVA_HOME" ./cli/moka daemon stop
@@ -58,6 +108,9 @@ jobs:
           gradle-version: "9.7.1"
           cache-disabled: true
       - name: Verify the Gson application against Gradle
+        env:
+          # Use the same Maven Central endpoint as Gradle for this fixture.
+          MOKA_MAVEN_REPO: https://repo.maven.apache.org/maven2
         run: |
           homes=("$HOME"/.moka/toolchains/temurin-*-linux-amd64)
           export JAVA_HOME="${homes[0]}"
@@ -86,7 +139,7 @@ jobs:
           - {runner: macos-15, target: darwin_arm64}
           - {runner: macos-15-intel, target: darwin_amd64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with:
@@ -100,6 +153,24 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Apply the base branch policy to pull requests
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git cat-file -e "$BASE_SHA:project/verification/performance.toml"; then
+            git show "$BASE_SHA:project/verification/performance.toml" > "$RUNNER_TEMP/performance.toml"
+            if git cat-file -e "$BASE_SHA:project/verification/performance.toml.sig"; then
+              git show "$BASE_SHA:project/verification/performance.toml.sig" > "$RUNNER_TEMP/performance.toml.sig"
+            fi
+          else
+            # Bootstrap the original policy when the base predates this file.
+            printf 'reference = "v0.4.0"\nmaximum_regression = 15\n' > "$RUNNER_TEMP/performance.toml"
+          fi
       - name: Test release archive and enforce 15% limit per workflow
         shell: bash
         env:
@@ -108,8 +179,10 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -o pipefail
+          policy=project/verification/performance.toml
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then policy="$RUNNER_TEMP/performance.toml"; fi
           python3 -Bu project/release/check.py "$VERSION" "$BASELINE" "$JAVA_HOME" \
-            --target "$TARGET" 2>&1 | tee results.txt
+            --target "$TARGET" --policy "$policy" 2>&1 | tee results.txt
       - name: Report measurements and failures
         if: always() && hashFiles('results.txt') != ''
         run: |

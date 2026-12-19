@@ -6,7 +6,7 @@ Lets change that.
 
 `moka` is a different way to work with Java. You get the edit, compile, test, and run loop of Go or C while writing standard Java. 
 
-Agents benefit the most on fast feedback loops. 
+**For coding agents:** [Build a Java application with Moka](docs/agents.md) · [Contribute to Moka itself](CONTRIBUTING.md)
 
 ## What to expect
 
@@ -285,10 +285,11 @@ Planned features:
 ## Documentation
 
 - [MANIFESTO.md](MANIFESTO.md) lays out the principles behind `moka` and why plain modern OpenJDK replaces heavy build and framework layers.
-- [docs/agents.md](docs/agents.md) gives coding agents concrete rules and examples for writing idiomatic `moka` code without falling back to Gradle, Spring Boot, or Lombok habits.
+- [Application guide](docs/agents.md) covers project layout, dependencies, tests, and an example JSON service.
+- [Contributor guide](CONTRIBUTING.md) covers developing the Moka toolchain, local checks, and performance requirements.
 - [docs/testing.md](docs/testing.md) explains how `moka test` discovers, compiles, caches, filters, and runs both plain Stage 1 tests and JUnit 5 suites.
 - [docs/benchmarks.md](docs/benchmarks.md) lists all local benchmark numbers and methodology for both `bench/` and the local JDK 25 service comparison.
-- [Release checks](project/release/README.md) cover installation and enforce a 15% slowdown limit per workflow against the latest stable Moka release.
+- [Release checks](project/release/README.md) cover installation and enforce a 15% slowdown limit per workflow against the latest stable and long-term reference releases.
 
 ## Requirements and environment
 

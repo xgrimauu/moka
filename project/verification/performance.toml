@@ -1,0 +1,15 @@
+# Policy changes require human review. See CONTRIBUTING.md.
+reference = "v0.4.0"
+maximum_regression = 15
+
+# Exceptions apply to one workflow on one platform against one baseline.
+# [[exception]]
+# workflow = "basic build"
+# platform = "linux_amd64"
+# baseline = "v0.4.0"
+# maximum_regression = 20
+# maximum_overhead_ms = 1.0
+# reason = "Describe the user impact and link the measurements in the issue."
+# issue = 123
+# approved_by = "maintainer"
+# expires = 2026-01-01
