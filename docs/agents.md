@@ -1,8 +1,6 @@
-# Writing Java for `moka` as a coding agent
+# Building Java applications and libraries with Moka
 
-Most public Java repositories use Gradle or Maven, Spring Boot, Lombok, Hibernate, and Mockito. Coding agents inherit those defaults from training data and apply them even when a project uses `moka`.
-
-This guide overrides those reflexes so you write fast, idiomatic Java 25 code for `moka` repositories without pulling in legacy enterprise boilerplate.
+Use this guide inside a Java project that uses `moka`. Start with the project's own instructions and `moka.toml`. If you're changing the Moka toolchain itself, follow [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Installing `moka`
 
@@ -15,7 +13,7 @@ export MOKA_JAVA_HOME="$(/usr/libexec/java_home -F -v 25)"
 moka version
 ```
 
-## First rules when entering a `moka` repository
+## Opening or creating a Java project
 
 Starting from scratch? In an **existing empty directory**, use `moka init`. To create a **new directory**, use `moka new my-app` from its parent. Both generate `src/main/Main.java` with a complete hello-world class. Read that file and replace its contents when writing your app. Never append imports below the generated class.
 

@@ -16,7 +16,9 @@ from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "project/onboarding"))
+sys.path.insert(0, str(ROOT / "project/verification"))
 from speed import Version, compare, expired
+import policy
 
 WEB_COMMIT = "7a81b5338e69454ed932471a07f91732f17eefea"  # moka-web v0.3.0
 REPO = "https://github.com/xgrimauu/moka"
@@ -38,6 +40,13 @@ def run(*args, env=None, cwd=None, expect="", code=0):
 
 
 def fetch_baseline(home, tag, target):
+    home.mkdir(parents=True, exist_ok=True)
+    binary = home / "moka"
+    checksum = home / "binary.sha256"
+    if binary.is_file() and checksum.is_file():
+        require(hashlib.sha256(binary.read_bytes()).hexdigest() == checksum.read_text(),
+                f"Corrupt cached baseline; remove {home}")
+        return binary
     name = f"moka_{tag[1:]}_{target}.tar.gz"
     url = f"{REPO}/releases/download/{tag}"
     curl = ("curl", "-fsSL", "--retry", "3")
@@ -47,7 +56,16 @@ def fetch_baseline(home, tag, target):
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     require(f"{digest}  {name}" in checksums.splitlines(), f"Bad baseline checksum: {name}")
     run("tar", "-xzf", archive, "-C", home, "moka")
-    return home / "moka"
+    checksum.write_text(hashlib.sha256(binary.read_bytes()).hexdigest())
+    return binary
+
+
+def fetch_web(web):
+    if not web.exists():
+        run("git", "clone", "--depth=1", "--branch=v0.3.0", REPO + "-web.git", web)
+    require(run("git", "-C", web, "rev-parse", "HEAD") == WEB_COMMIT and
+            not run("git", "-C", web, "status", "--porcelain", "--untracked-files=all", "--ignored"),
+            f"Unexpected moka-web revision or local changes in {web}")
 
 
 def java_home(home):
@@ -77,15 +95,15 @@ esac
     return str(tools)
 
 
-def smoke(home, baseline, version, java21, target):
+def smoke(home, baseline, version, java21, target, *, source=ROOT, toolchains=None):
     tools = installer_path(home)
     env = dict(HOME=str(home), PATH=tools, MOKA_VERSION="v" + version,
-               ASSETS=str(ROOT / "dist"), TMPDIR=str(home))
-    installer = ("sh", ROOT / "install.sh")
+               ASSETS=str(source / "dist"), TMPDIR=str(home))
+    installer = ("sh", source / "install.sh")
     cli = home / ".local/bin/moka"
     cli.parent.mkdir(parents=True)
     shutil.copy2(baseline, cli)
-    archive = ROOT / f"dist/moka_{version}_{target}.tar.gz"
+    archive = source / f"dist/moka_{version}_{target}.tar.gz"
     # Neither a damaged download nor failed JDK setup may replace the old CLI.
     damaged = home / "damaged"
     damaged.mkdir()
@@ -93,10 +111,14 @@ def smoke(home, baseline, version, java21, target):
     shutil.copyfile(archive.parent / "checksums.txt", damaged / "checksums.txt")
     run(*installer, env=dict(env, ASSETS=str(damaged)), code=1, expect="SHA-256 mismatch")
     require(cli.read_bytes() == baseline.read_bytes(), "Bad checksum replaced the old CLI")
-    run(*installer, env=dict(env, MOKA_JAVA_HOME=str(java21)), code=1, expect="JDK 25 required")
+    run(*installer, env=dict(env, MOKA_JAVA_HOME=str(java21 or damaged)), code=1, expect="JDK 25 required")
     require(cli.read_bytes() == baseline.read_bytes(), "Failed upgrade replaced the old CLI")
     require(not (home / ".moka/toolchains").exists(), "Override provisioned a JDK")
 
+    if toolchains:
+        # Local iteration reuses the already provisioned distribution.
+        (home / ".moka").mkdir(exist_ok=True)
+        (home / ".moka/toolchains").symlink_to(toolchains)
     start = perf_counter()
     output = run(*installer, env=env, expect=f"Installed moka {version} (jdk 25")
     require("managed)" in output, output)
@@ -105,6 +127,8 @@ def smoke(home, baseline, version, java21, target):
     inode = managed.stat().st_ino
     offline = dict(env, HTTPS_PROXY="http://127.0.0.1:1")
     for major, jdk in ((21, java21), (25, managed)):
+        if not jdk:
+            continue
         system = dict(offline, JAVA_HOME=str(jdk), PATH=f"{jdk}/bin:{tools}")
         start = perf_counter()
         run(*installer, env=system, expect=f"{managed}, managed)")
@@ -133,8 +157,42 @@ def smoke(home, baseline, version, java21, target):
         moka("daemon", "stop")
     moka("clean", "--all")
     moka("setup", "--offline", expect="managed)")
-    print("PASS: checksum, upgrade rollback, no system Java, Java 21/25, override, offline, source, javac, JAR, clean")
+    print("PASS: checksum, upgrade rollback, no system Java, override, offline, source, javac, JAR, clean")
     return cli, managed
+
+
+def benchmark(candidate, home, jdk, web, binaries, target, rules, *, samples=SAMPLES, warmups=WARMUPS):
+    results = {}
+    failed = False
+    for tag, binary in binaries.items():
+        print(f"Comparing {target} with {tag}")
+        with TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            old, new = Path(tmp) / "base", Path(tmp) / "next"
+            new.mkdir()
+            (new / ".moka").symlink_to(home / ".moka")
+            env = dict(PATH=os.environ["PATH"], HOME=str(binary.parent))
+            if tag == "v0.4.0":
+                env["MOKA_JAVA_HOME"] = str(jdk)
+            else:
+                run(binary, "setup", env=env)
+                env["JAVA_HOME"] = str(java_home(binary.parent))
+                old.mkdir()
+                (old / ".moka").symlink_to(binary.parent / ".moka")
+            print(run(binary, "version", env=env, expect=f"moka {tag[1:]} (jdk 25"))
+            base = Version(old, binary, web, None, cleanup, env=env)
+            current = Version(new, candidate, web, None, cleanup,
+                              env=dict(PATH=env["PATH"], JAVA_HOME=str(jdk)))
+            rows = results[tag] = {}
+
+            def evaluate(label, before, after):
+                rows[label] = [before, after]
+                return policy.passes(rules, target, tag, label, before, after)
+
+            failed |= bool(compare([base, current], samples, warmups=warmups,
+                                   short_samples=SAMPLES, show_spread=True, evaluate=evaluate))
+            require(set(rows) == policy.WORKFLOWS, f"Incomplete workflow results for {tag}")
+    require(not failed, "Performance limit exceeded; see FAIL rows above")
+    return results
 
 
 def main():
@@ -143,6 +201,7 @@ def main():
     parser.add_argument("baseline", help="latest published stable tag")
     parser.add_argument("java21", type=Path, help="JDK 21 for installer compatibility tests")
     parser.add_argument("--target", help="expected OS and architecture on this runner")
+    parser.add_argument("--policy", type=Path, default=policy.POLICY)
     args = parser.parse_args()
     require(re.fullmatch(r"\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?", args.version), "Invalid candidate version")
     require(re.fullmatch(r"v\d+\.\d+\.\d+", args.baseline), "Expected a stable baseline tag")
@@ -156,30 +215,16 @@ def main():
     print(f"{target}: {args.baseline} -> v{args.version}, {SAMPLES} alternating pairs")
     signal.signal(signal.SIGALRM, expired)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    with TemporaryDirectory(prefix="moka-release-") as tmp, ExitStack() as cleanup:
+    rules = policy.load(args.policy)
+    with TemporaryDirectory(prefix="moka-release-") as tmp:
         root = Path(tmp)
-        old, new, web = root / "base", root / "next", root / "web"
-        old.mkdir()
+        new, web = root / "next", root / "web"
         new.mkdir()
-        baseline = fetch_baseline(old, args.baseline, target)
-        candidate, jdk = smoke(new, baseline, args.version, args.java21, target)
-        run("git", "clone", "--depth=1", "--branch=v0.3.0", REPO + "-web.git", web)
-        require(run("git", "-C", web, "rev-parse", "HEAD") == WEB_COMMIT, "Unexpected moka-web revision")
-        # v0.4.0 predates setup. Compare it on the candidate JDK. Later releases
-        # use their own managed JDK so a JDK upgrade is included in the gate.
-        env = dict(PATH=os.environ["PATH"], HOME=str(old))
-        if args.baseline == "v0.4.0":
-            env["MOKA_JAVA_HOME"] = str(jdk)
-        else:
-            run(baseline, "setup", env=env)
-            env["JAVA_HOME"] = str(java_home(old))
-        print(run(baseline, "version", env=env, expect=f"moka {args.baseline[1:]} (jdk 25"))
-        print(run(candidate, "version", env=dict(PATH=env["PATH"], HOME=str(new))))
-        base = Version(old, baseline, web, None, cleanup, env=env)
-        # The HTTP samples launch the packaged JAR via JAVA_HOME.
-        current = Version(new, candidate, web, None, cleanup,
-                          env=dict(PATH=env["PATH"], JAVA_HOME=str(jdk)))
-        return compare([base, current], SAMPLES, warmups=WARMUPS, show_spread=True)
+        binaries = {tag: fetch_baseline(root / tag, tag, target)
+                    for tag in policy.baselines(rules, args.baseline)}
+        candidate, jdk = smoke(new, binaries[args.baseline], args.version, args.java21, target)
+        fetch_web(web)
+        benchmark(candidate, new, jdk, web, binaries, target, rules)
 
 
 if __name__ == "__main__":
