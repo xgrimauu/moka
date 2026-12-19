@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -218,8 +217,8 @@ func loadProjectDeps(jdk JDK, cacheDir, targetPath string, options *CompileOptio
 	if err != nil || !hasManifest {
 		return nil, ResolvedDeps{}, 0, err
 	}
-	if options.Release == "" && manifest.Java > 0 {
-		options.Release = strconv.Itoa(manifest.Java)
+	if options.Release == "" {
+		options.Release = manifest.javacRelease()
 	}
 	if explicitMain != nil && *explicitMain == "" && manifest.Main != "" {
 		*explicitMain = manifest.Main
@@ -856,10 +855,7 @@ func cmdAdd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var options CompileOptions
-	if manifest.Java > 0 {
-		options.Release = strconv.Itoa(manifest.Java)
-	}
+	options := CompileOptions{Release: manifest.javacRelease()}
 	deps, err := resolveProjectDeps(jdk, cacheDir, workingDir, manifest, options, true)
 	if err != nil {
 		restore()
@@ -912,10 +908,7 @@ func cmdSync(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var options CompileOptions
-	if manifest.Java > 0 {
-		options.Release = strconv.Itoa(manifest.Java)
-	}
+	options := CompileOptions{Release: manifest.javacRelease()}
 	deps, err := resolveProjectDeps(jdk, cacheDir, projectDir, manifest, options, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "moka sync: %v\n", err)
@@ -960,10 +953,7 @@ func cmdDeps(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var options CompileOptions
-	if manifest.Java > 0 {
-		options.Release = strconv.Itoa(manifest.Java)
-	}
+	options := CompileOptions{Release: manifest.javacRelease()}
 	deps, err := resolveProjectDeps(jdk, cacheDir, projectDir, manifest, options, false)
 	if err != nil {
 		fmt.Fprintf(stderr, "moka deps: %v\n", err)

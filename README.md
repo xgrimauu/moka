@@ -295,6 +295,11 @@ Planned features:
 
 `moka` requires JDK 25. Check its location and version with `moka version`. Both `new` and `init` default to `java = 25`. Use `--java` to target an older Java release with the JDK 25 compiler.
 
+By default, `java = 25` uses the installed JDK 25 APIs. Use `--release 25` to
+restrict compilation to the API signatures shipped in `ct.sym`. Moka passes
+`--release` automatically for older targets, preview features and projects
+with a declared target and annotation processors.
+
 - In the prototype, set `MOKA_JAVA_HOME` to an existing JDK 25 directory during installation and use to skip the managed JDK. Moka ignores `JAVA_HOME` and `PATH` when selecting Java. To switch back, unset the override and run `moka setup`.
 - `MOKA_CACHE_DIR` overrides the cache directory.
 - `MOKA_MAVEN_REPO` overrides the Maven repository URL. The default is Maven Central.
