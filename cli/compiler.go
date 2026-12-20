@@ -29,6 +29,7 @@ type BuildInputs struct {
 
 type CompileResult struct {
 	BuildKey      string
+	ABI           string
 	ClassesDir    string
 	MainClasses   []MainCandidate
 	FileCount     int
@@ -38,6 +39,15 @@ type CompileResult struct {
 	UsedWorker    bool
 	Diagnostics   string
 	Duration      time.Duration
+}
+
+// Only javac can reuse a classpath across implementation edits. Processors
+// can read the actual class files, so retain the full build key for them.
+func (result CompileResult) classpathToken(hasProcessors bool) string {
+	if !hasProcessors && result.ABI != "" {
+		return "abi:" + result.ABI
+	}
+	return result.BuildKey
 }
 
 type CompileError struct {
@@ -286,6 +296,7 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 		if meta, classesDir, ok := loadCacheEntry(entryDir); ok {
 			return CompileResult{
 				BuildKey:    buildKey,
+				ABI:         meta.ABI,
 				ClassesDir:  classesDir,
 				MainClasses: meta.MainClasses,
 				FileCount:   len(sources),
@@ -367,20 +378,22 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 		SourceName:  label,
 		MainClasses: mainClasses,
 	}
+	var state *IncState
+	if !effectiveOptions.NoCache && (scopeKey != "" || inspectMain) {
+		state, _ = buildFullIncState(buildKey, tempClassesDir, sources)
+		if state != nil && inspectMain {
+			meta.ABI = state.classpathABI()
+		}
+	}
 	if err := commitCacheEntry(cacheDir, tempDir, entryDir, meta, effectiveOptions.NoCache); err != nil {
 		return CompileResult{}, err
 	}
-
-	classesDir := filepath.Join(entryDir, "classes")
-	if !effectiveOptions.NoCache && scopeKey != "" && len(sources) >= 2 {
-		if incrementalState, err := buildFullIncState(buildKey, classesDir, sources); err == nil {
-			_ = saveIncState(cacheDir, scopeKey, incrementalState)
-		}
-	}
+	_ = saveIncState(cacheDir, scopeKey, state)
 
 	return CompileResult{
 		BuildKey:      buildKey,
-		ClassesDir:    classesDir,
+		ABI:           meta.ABI,
+		ClassesDir:    filepath.Join(entryDir, "classes"),
 		MainClasses:   mainClasses,
 		FileCount:     len(sources),
 		CompiledFiles: len(sources),

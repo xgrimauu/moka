@@ -143,6 +143,32 @@ public class Main {
 	}
 }
 
+func TestLocalJarABIRejectsDamagedCache(t *testing.T) {
+	cache, dir := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "lib.jar")
+	jar := buildEmptyJar(t)
+	if err := os.WriteFile(path, jar, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hashFileSHA256(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := localJarToken(cache, path, jar, false)
+	entry := filepath.Join(cache, "incremental", cacheFormatVersion, digest)
+	data, err := os.ReadFile(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 1
+	if err := os.WriteFile(entry, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := localJarToken(cache, path, jar, false); got != want {
+		t.Fatalf("used corrupted JAR ABI: got %q, want %q", got, want)
+	}
+}
+
 func TestLocalSourceDependencyFatJarAndCycleDetection(t *testing.T) {
 	cacheDir := t.TempDir()
 	root := t.TempDir()

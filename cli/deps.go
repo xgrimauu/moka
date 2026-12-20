@@ -1,9 +1,12 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -275,6 +278,75 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(checksum[:]), nil
 }
 
+// Local JARs can be rebuilt between invocations. Memoize their compile-time
+// interface by content so unchanged JARs don't need another full class scan.
+func localJarToken(cacheDir, jarPath string, data []byte, hasProcessors bool) string {
+	contentHash := sha256.Sum256(data)
+	digest := hex.EncodeToString(contentHash[:])
+	fallback := "jar:" + digest
+	if hasProcessors {
+		return fallback
+	}
+	abiPath := filepath.Join(cacheDir, "incremental", cacheFormatVersion, digest)
+	prefix := "jar-abi:" + filepath.Base(jarPath) + ":"
+	checksum := func(sum []byte) [sha256.Size]byte {
+		return sha256.Sum256(append(contentHash[:], sum...))
+	}
+	if record, err := os.ReadFile(abiPath); err == nil && len(record) == 2*sha256.Size {
+		sum := record[:sha256.Size]
+		check := checksum(sum)
+		if bytes.Equal(check[:], record[sha256.Size:]) {
+			return prefix + hex.EncodeToString(sum)
+		}
+	}
+	jar, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return fallback
+	}
+
+	h := sha256.New()
+	for _, file := range jar.File {
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		// javac can implicitly compile sources from the classpath.
+		if strings.HasSuffix(file.Name, ".java") {
+			return fallback
+		}
+		// Include versioned entry paths and hash module descriptors, the
+		// multi-release manifest and other resources in full.
+		writeHashField(h, file.Name)
+		r, err := file.Open()
+		if err != nil {
+			return fallback
+		}
+		if !strings.HasSuffix(file.Name, ".class") || filepath.Base(file.Name) == "module-info.class" {
+			resource := sha256.New()
+			_, err = io.Copy(resource, r)
+			r.Close()
+			if err != nil {
+				return fallback
+			}
+			writeHashBytes(h, resource.Sum(nil))
+			continue
+		}
+		data, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			return fallback
+		}
+		abi, err := parseClassABI(data)
+		if err != nil {
+			return fallback
+		}
+		writeHashField(h, abi.ABIHash)
+	}
+	sum := h.Sum(nil)
+	check := checksum(sum)
+	_ = writeFileAtomic(abiPath, append(sum, check[:]...))
+	return prefix + hex.EncodeToString(sum)
+}
+
 func lockedJarsToDeps(cacheDir string, jars []LockedJar, kind, tokenPrefix string) []DepInfo {
 	entries := make([]DepInfo, 0, len(jars))
 	for _, jar := range jars {
@@ -399,6 +471,7 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 	}
 
 	// Compile source dependencies (local folders and git repos) in post-order with cycle detection.
+	hasProcessors := len(processorEntries) > 0
 	compiledSource := make(map[string]DepInfo)
 	visiting := make(map[string]bool)
 	var orderedEntries, testEntries []DepInfo
@@ -440,7 +513,7 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 		depTokens = append(depTokens, mavenTokens...)
 
 		if hasSub {
-			subClasspath, subTokens, err := resolveSourceDepMap(absDir, subManifest.Dependencies, "", lockedGitByRepo, cacheDir, append(stack, absDir), compileDepDir, sink)
+			subClasspath, subTokens, err := resolveSourceDepMap(absDir, subManifest.Dependencies, "", lockedGitByRepo, cacheDir, hasProcessors, append(stack, absDir), compileDepDir, sink)
 			if err != nil {
 				return DepInfo{}, err
 			}
@@ -468,7 +541,7 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 			ClasspathEntry: compileResult.ClassesDir,
 			SourceDir:      absDir,
 			ResourcesDir:   projectResourcesDir(absDir, "main"),
-			CacheToken:     "dir:" + compileResult.BuildKey,
+			CacheToken:     "dir:" + compileResult.classpathToken(hasProcessors),
 			UsesReflection: usesReflection,
 		}
 		compiledSource[absDir] = info
@@ -478,11 +551,11 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 
 	// Mark root as visiting so a local dependency pointing back at root is detected cleanly.
 	visiting[absProjectDir] = true
-	if _, _, err := resolveSourceDepMap(absProjectDir, rootManifest.Dependencies, "", lockedGitByRepo, cacheDir, []string{absProjectDir}, compileDepDir, addEntry); err != nil {
+	if _, _, err := resolveSourceDepMap(absProjectDir, rootManifest.Dependencies, "", lockedGitByRepo, cacheDir, hasProcessors, []string{absProjectDir}, compileDepDir, addEntry); err != nil {
 		return ResolvedDeps{}, err
 	}
 	if len(rootManifest.Test.Dependencies) > 0 {
-		if _, _, err := resolveSourceDepMap(absProjectDir, rootManifest.Test.Dependencies, "test-", lockedGitByRepo, cacheDir, []string{absProjectDir}, compileDepDir, addTestEntry); err != nil {
+		if _, _, err := resolveSourceDepMap(absProjectDir, rootManifest.Test.Dependencies, "test-", lockedGitByRepo, cacheDir, hasProcessors, []string{absProjectDir}, compileDepDir, addTestEntry); err != nil {
 			return ResolvedDeps{}, err
 		}
 	}
@@ -524,6 +597,7 @@ func resolveSourceDepMap(
 	kindPrefix string,
 	lockedGitByRepo map[string]LockedGit,
 	cacheDir string,
+	hasProcessors bool,
 	stack []string,
 	compileDepDir func(depName, kind, spec, dir string, stack []string, sink func(DepInfo)) (DepInfo, error),
 	addEntry func(DepInfo),
@@ -556,7 +630,7 @@ func resolveSourceDepMap(
 				}
 				tokens = append(tokens, info.CacheToken)
 			} else if strings.HasSuffix(localPath, ".jar") {
-				shaHex, err := hashFileSHA256(localPath)
+				data, err := os.ReadFile(localPath)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -566,7 +640,7 @@ func resolveSourceDepMap(
 					Kind:           jarKind,
 					Spec:           spec,
 					ClasspathEntry: localPath,
-					CacheToken:     "jar:" + shaHex,
+					CacheToken:     localJarToken(cacheDir, localPath, data, hasProcessors),
 					UsesReflection: usesReflection,
 				}
 				addEntry(info)

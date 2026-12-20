@@ -39,9 +39,9 @@ Use Java's built-in `assert` keyword or throw any exception on failure. `moka te
 
 ## How `moka test` works under the hood
 
-1. `moka test` compiles `src/main` through the normal build cache first, then compiles `src/test` against the main classes, production dependencies, test dependencies, and annotation processors inside the warm `MokaWorker`. Editing a test file skips recompiling `src/main`.
+1. `moka test` builds `src/main` first, then compiles `src/test` against the main classes and dependencies. Editing a test file skips recompiling `src/main`. When only a production method body changes, Moka can reuse compiled tests and run them against the updated classes. This also works for source dependencies and local JARs. Changes to signatures or inlined constants invalidate the test compilation. With annotation processors, Moka uses the full build and dependency hashes because processors can read class files directly.
 2. After `src/test` compiles, `moka` parses the emitted `.class` files directly in Go to find matching `void test*()` methods. There is no classpath scanner and no reflection lookup at test startup.
-3. `moka` generates `__MokaTestRunner.java` plus one small `__MokaTestBridge.java` in each test package so package-private test classes and methods are invoked with plain Java calls. The generated runner compiles into its own cache entry, so editing test method bodies or passing a different `--filter` reuses the cached runner bytecode.
+3. `moka` generates `__MokaTestRunner.java` plus one small `__MokaTestBridge.java` in each test package for package-private access. The runner checks the filter and calls each selected method directly through a generated `switch`. This avoids creating a lambda for every test at startup. Editing test method bodies or changing `--filter` reuses the cached runner bytecode.
 4. `moka` launches a fresh `java -ea` process for every run so static fields, system properties, and threads start clean.
 
 ## Test-only dependencies and resources
@@ -78,7 +78,7 @@ Put test configuration files in `src/test/resources`. At test runtime, `src/test
 
 ## Filtering and output
 
-Run the whole suite or filter by substring against `ClassName#methodName` or `ClassName.methodName`:
+Run the whole suite or match a substring of `ClassName#methodName`, `ClassName.methodName` or a JUnit display name:
 
 ```sh
 moka test
@@ -141,9 +141,9 @@ In `--json` mode, `moka` redirects `System.out` from test code to `System.err` s
 
 | Flag | Purpose |
 | --- | --- |
-| `--filter <pattern>` | Run only tests whose `Class#method` or `Class.method` contains `<pattern>` |
+| `--filter <pattern>` | Match a substring of `Class#method`, `Class.method` or a JUnit display name |
 | `--json` | Emit structured JSON results to standard output |
-| `--timing` | Print `deps`, `main`, `test`, `runner`, `run`, and `total` timings to standard error |
+| `--timing` | Print build timings and the phases of each test JVM to standard error |
 | `--jvm-arg <arg>` | Pass an extra flag to the test JVM, repeatable |
 | `--release <N>` | Override the target Java release |
 | `--enable-preview` | Enable Java preview features during compile and run |
@@ -176,8 +176,39 @@ This adds `org.junit.jupiter:junit-jupiter` under `[test.maven]` in `moka.toml` 
 Instead of letting JUnit Platform scan every JAR on the classpath, `moka` inspects only the compiled `.class` files in `src/test` in Go:
 
 - It recognizes `@Test`, `@ParameterizedTest`, `@RepeatedTest`, `@TestFactory`, `@TestTemplate`, `@Nested`, `@Suite`, `@Testable`, `@AnalyzeClasses`, and `@ArchTest`, plus inherited base test classes and custom meta-annotations declared inside `src/test`.
-- It passes exact top-level test class names to a small cached `__MokaJUnitRunner` using `DiscoverySelectors.selectClass(...)`. Because `__MokaJUnitRunner` has no compile-time dependency on your source files, its compiled bytecode stays cached across edits to `src/main` and `src/test`.
-- `--filter`, `--json`, `--jvm-arg`, and `--timing` work identically for JUnit 5 suites, plain Stage 1 suites, and mixed suites during migration.
+- For a filter like `RouterTest` or `RouterTest#testExactRouteMatches`, Moka narrows the classes sent to Jupiter and can select a single no-argument `@Test` method directly. JUnit still checks the substring against method and display names. For example, `RouterTest#testGet` also matches `RouterTest#testGetWithHeaders`.
+- Moka asks JUnit to check custom annotations named in the test bytecode for display names and generators. Ambiguous class names, a custom default generator, `junit-platform.properties` or additional engines keep full discovery.
+- The internal JUnit runner uses JDK 25. Changing the filter or the project's Java target reuses the runner when its dependencies stay the same. Your application and test classes still use the requested target.
+
+### Reading test timings
+
+```sh
+moka test --filter RouterTest --json --timing
+```
+
+The JSON goes to stdout. Timing lines go to stderr. `run` covers the entire lifetime of the test JVMs, including shutdown. For each JUnit JVM:
+
+- `startup` estimates the time from launching Java to entering the runner's `main` method.
+- `init` covers request construction and launcher setup. `discovery` runs from the launcher call until JUnit starts the test plan. The class count shows how many candidates Moka sent to JUnit.
+- `execution` measures wall time for the test plan, including callbacks and live output. `report` measures the final summary or JSON output. JSON `duration_ms` sums individual test times, which can overlap during parallel execution.
+
+Plain Java tests report `startup`, `execution` and `report`. Mixed suites print a separate line for each JVM.
+
+### Trying parallel JUnit execution
+
+Moka leaves scheduling to JUnit. To try two concurrent classes with sequential methods in each, run:
+
+```sh
+moka test --timing \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.enabled=true \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.mode.classes.default=concurrent \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.mode.default=same_thread \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.config.strategy=fixed \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.config.fixed.parallelism=2 \
+  --jvm-arg=-Djunit.jupiter.execution.parallel.config.fixed.max-pool-size=2
+```
+
+Compare repeated runs against sequential results before adopting this setting. Tests that change the default locale, system properties or shared clients can interfere with each other. JUnit worker threads can also change the daemon status inherited by threads a test creates.
 
 ### Local JUnit 5 benchmarks
 

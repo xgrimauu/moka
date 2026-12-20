@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,7 +35,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flagSet.Var(&jvmArgs, "jvm-arg", "extra JVM `argument` (repeatable)")
 	flagSet.BoolVar(&compileOptions.NoCache, "no-cache", false, "bypass build cache")
 	flagSet.BoolVar(&compileOptions.NoDaemon, "no-daemon", false, "disable persistent compiler worker")
-	flagSet.BoolVar(&showTiming, "timing", false, "print timings")
+	flagSet.BoolVar(&showTiming, "timing", false, "print build and test JVM phase timings to stderr")
 
 	if err := flagSet.Parse(reordered); err != nil {
 		return flagExitCode(flagSet, stdout, err)
@@ -101,7 +102,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if hasMain {
 		testInputs.Classpath = append(testInputs.Classpath, mainResult.ClassesDir)
-		testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, "main:"+mainResult.BuildKey)
+		testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, "main:"+mainResult.classpathToken(len(testInputs.ProcessorPath) > 0))
 	}
 	testInputs.Classpath = append(testInputs.Classpath, deps.TestClasspaths()...)
 	testInputs.Classpath = append(testInputs.Classpath, deps.Classpaths()...)
@@ -117,12 +118,12 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, testResult.Diagnostics)
 	}
 
-	plainTests, junitClasses, err := discoverTests(testResult.ClassesDir)
+	plainTests, junit, err := discoverTests(testResult.ClassesDir, filter)
 	if err != nil {
 		fmt.Fprintf(stderr, "moka test: inspect compiled test classes: %v\n", err)
 		return 1
 	}
-	if len(plainTests) == 0 && len(junitClasses) == 0 {
+	if len(plainTests) == 0 && len(junit.classes) == 0 {
 		writeNoTestsOutput(stdout, asJSON)
 		return 0
 	}
@@ -141,7 +142,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	baseRunClasspath = append(baseRunClasspath, deps.Classpaths()...)
 
 	runPlain := len(plainTests) > 0
-	runJUnit := len(junitClasses) > 0
+	runJUnit := len(junit.classes) > 0
 	if runPlain && filter != "" {
 		matchedPlain := 0
 		for _, testCase := range plainTests {
@@ -166,12 +167,7 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var junitOutBuf, plainOutBuf bytes.Buffer
 	mergeJSON := asJSON && runJUnit && runPlain
 
-	runRunner := func(name string, sources []sourceFile, inputs BuildInputs, mainClass string, extraArgs []string, targetStdout io.Writer) bool {
-		result, compileErr := compileSourcesWithInputs(jdk, cacheDir, name, sources, compileOptions, inputs, false)
-		if compileErr != nil {
-			printCompileError(stderr, "test", compileErr)
-			return false
-		}
+	runRunner := func(result CompileResult, mainClass string, extraArgs []string, targetStdout io.Writer) bool {
 		runnerDuration += result.Duration
 		if runnerLabel == "" {
 			runnerLabel = compileModeLabel(result)
@@ -179,11 +175,23 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			runnerLabel += "+" + compileModeLabel(result)
 		}
 
+		// System.exit(0) inside a test also exits the runner. Require a separate
+		// completion byte from each JVM after it finishes reporting its results.
+		done, err := os.CreateTemp(cacheDir, "test-complete-*")
+		if err != nil {
+			fmt.Fprintf(stderr, "moka test: %v\n", err)
+			return false
+		}
+		defer os.Remove(done.Name())
+		defer done.Close()
 		runCP := append([]string{result.ClassesDir}, baseRunClasspath...)
-		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, runCP, mainClass, asJSON, filter)
+		javaArgs := buildTestJVMArgs(compileOptions, jvmArgs, runCP, mainClass, done.Name(), asJSON, filter)
+		start := time.Now()
+		if showTiming {
+			javaArgs = append(javaArgs, "--timing", strconv.FormatInt(start.UnixMilli(), 10))
+		}
 		javaArgs = append(javaArgs, extraArgs...)
 
-		start := time.Now()
 		code, execErr := execJava(jdk.Java, javaArgs, stdin, targetStdout, stderr)
 		runDuration += time.Since(start)
 		if execErr != nil {
@@ -192,32 +200,52 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		if code != 0 {
 			exitCode = code
+		} else {
+			var marker [1]byte
+			if _, err := done.Read(marker[:]); err != nil || marker[0] != 1 {
+				fmt.Fprintln(stderr, "moka test: test runner did not complete (check for System.exit in tests)")
+				return false
+			}
 		}
 		return true
 	}
 
 	if runJUnit {
-		if !classpathHasClass(baseRunClasspath, "org/junit/platform/launcher/core/LauncherFactory.class") {
-			fmt.Fprintln(stderr, "moka test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
-			return 1
+		// The launcher runs on Moka's JDK 25 and never links to project classes.
+		// Reuse it across projects with different Java targets.
+		options := CompileOptions{NoCache: compileOptions.NoCache, NoDaemon: compileOptions.NoDaemon}
+		classpath, tokens := junitRunnerBuildDeps(deps)
+		inputs := BuildInputs{
+			Classpath:       classpath,
+			ClasspathTokens: append([]string{junitRunnerCacheScope}, tokens...),
 		}
-
-		junitRunnerCP, junitRunnerTokens := junitRunnerBuildDeps(deps)
-		junitRunnerInputs := BuildInputs{
-			Classpath:       junitRunnerCP,
-			ClasspathTokens: append([]string{junitRunnerCacheScope}, junitRunnerTokens...),
+		runner, err := compileSourcesWithInputs(jdk, cacheDir, "moka-junit-runner", junitRunnerSources(), options, inputs, false)
+		if err != nil {
+			// Only inspect dependency JARs when diagnosing a missing launcher.
+			if !classpathHasClass(classpath, "org/junit/platform/launcher/core/LauncherFactory.class") {
+				fmt.Fprintln(stderr, "moka test: found JUnit 5 tests in src/test, but org.junit.platform:junit-platform-launcher is missing from the test classpath; add org.junit.jupiter:junit-jupiter to [test.maven]")
+			} else {
+				printCompileError(stderr, "test", err)
+			}
+			return 1
 		}
 		var extraArgs []string
 		if runPlain {
 			extraArgs = append(extraArgs, "--allow-empty-filter")
 		}
+		for _, selector := range junit.selectors {
+			extraArgs = append(extraArgs, "--select", selector)
+		}
+		for _, annotation := range junit.annotations {
+			extraArgs = append(extraArgs, "--annotation", annotation)
+		}
 		extraArgs = append(extraArgs, "--")
-		extraArgs = append(extraArgs, junitClasses...)
+		extraArgs = append(extraArgs, junit.classes...)
 		targetStdout := stdout
 		if mergeJSON {
 			targetStdout = &junitOutBuf
 		}
-		if !runRunner("moka-junit-runner", junitRunnerSources(), junitRunnerInputs, "__MokaJUnitRunner", extraArgs, targetStdout) {
+		if !runRunner(runner, "__MokaJUnitRunner", extraArgs, targetStdout) {
 			return 1
 		}
 	}
@@ -227,11 +255,17 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Classpath:       append([]string{testResult.ClassesDir}, testInputs.Classpath...),
 			ClasspathTokens: []string{testRunnerCacheScope},
 		}
+		sources := generateTestRunnerSources(plainTests)
+		runner, err := compileSourcesWithInputs(jdk, cacheDir, "moka-test-runner", sources, compileOptions, runnerInputs, false)
+		if err != nil {
+			printCompileError(stderr, "test", err)
+			return 1
+		}
 		targetStdout := stdout
 		if mergeJSON {
 			targetStdout = &plainOutBuf
 		}
-		if !runRunner("moka-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__MokaTestRunner", nil, targetStdout) {
+		if !runRunner(runner, "__MokaTestRunner", nil, targetStdout) {
 			return 1
 		}
 	}
@@ -261,14 +295,14 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
-func buildTestJVMArgs(compileOptions CompileOptions, jvmArgs []string, classpath []string, mainClass string, asJSON bool, filter string) []string {
+func buildTestJVMArgs(compileOptions CompileOptions, jvmArgs []string, classpath []string, mainClass, completionPath string, asJSON bool, filter string) []string {
 	javaArgs := make([]string, 0, len(jvmArgs)+10)
 	javaArgs = append(javaArgs, "-ea")
 	if compileOptions.EnablePreview {
 		javaArgs = append(javaArgs, "--enable-preview")
 	}
 	javaArgs = append(javaArgs, jvmArgs...)
-	javaArgs = append(javaArgs, "-cp", strings.Join(classpath, string(os.PathListSeparator)), mainClass)
+	javaArgs = append(javaArgs, "-cp", strings.Join(classpath, string(os.PathListSeparator)), mainClass, completionPath)
 	if asJSON {
 		javaArgs = append(javaArgs, "--json")
 	}
@@ -397,50 +431,60 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 
 	var runnerBuilder strings.Builder
 	runnerBuilder.WriteString(`public final class __MokaTestRunner {
-    @java.lang.FunctionalInterface
-    private interface __MokaAction {
-        void run() throws java.lang.Throwable;
-    }
-
     private static final class __MokaCase {
         final java.lang.String className;
         final java.lang.String methodName;
-        final __MokaAction action;
 
-        __MokaCase(java.lang.String className, java.lang.String methodName, __MokaAction action) {
+        __MokaCase(java.lang.String className, java.lang.String methodName) {
             this.className = className;
             this.methodName = methodName;
-            this.action = action;
         }
     }
 
-    private static java.util.List<__MokaCase> __mokaCases() {
-        java.util.List<__MokaCase> __mokaList = new java.util.ArrayList<__MokaCase>();
+    private static __MokaCase[] cases() {
+        return new __MokaCase[] {
 `)
 
-	for i, testCase := range tests {
-		runnerBuilder.WriteString(fmt.Sprintf("        __mokaList.add(new __MokaCase(%s, %s, () -> %s));\n",
-			javaStringLiteral(testCase.ClassName),
-			javaStringLiteral(testCase.MethodName),
-			callExpressions[i],
-		))
+	for _, testCase := range tests {
+		fmt.Fprintf(&runnerBuilder, "            new __MokaCase(%s, %s),\n",
+			javaStringLiteral(testCase.ClassName), javaStringLiteral(testCase.MethodName))
 	}
 
-	runnerBuilder.WriteString(`        return __mokaList;
+	// Dispatch by the same index as the case list. A lambda per case makes
+	// the JVM link every test at startup, even when only one test is selected.
+	// Keep the parameter from shadowing a package or unnamed-package class.
+	index := "index"
+	for slices.ContainsFunc(callExpressions, func(call string) bool { return strings.HasPrefix(call, index+".") }) {
+		index += "_"
+	}
+	fmt.Fprintf(&runnerBuilder, `        };
     }
 
-    public static void main(java.lang.String[] args) {
+    private static void runCase(int %[1]s) throws java.lang.Throwable {
+        switch (%[1]s) {
+`, index)
+	for i, call := range callExpressions {
+		fmt.Fprintf(&runnerBuilder, "            case %d: %s; return;\n", i, call)
+	}
+	runnerBuilder.WriteString(`            default: throw new java.lang.AssertionError();
+        }
+    }
+
+    public static void main(java.lang.String[] args) throws java.io.IOException {
+        long entered = java.lang.System.currentTimeMillis();
+        long launch = 0;
         boolean asJson = false;
         java.lang.String filter = "";
-        for (int i = 0; i < args.length; i++) {
+        for (int i = 1; i < args.length; i++) {
             if ("--json".equals(args[i])) {
                 asJson = true;
+            } else if ("--timing".equals(args[i])) {
+                launch = java.lang.Long.parseLong(args[++i]);
             } else if ("--filter".equals(args[i]) && i + 1 < args.length) {
                 filter = args[++i];
             }
         }
 
-        java.util.List<__MokaCase> cases = __mokaCases();
         java.io.PrintStream output = java.lang.System.out;
         if (asJson) {
             java.lang.System.setOut(java.lang.System.err);
@@ -451,15 +495,17 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         int failed = 0;
         long totalTestNanos = 0L;
 
-        for (int i = 0; i < cases.size(); i++) {
-            __MokaCase testCase = cases.get(i);
+        long execution = java.lang.System.nanoTime();
+        __MokaCase[] cases = cases();
+        for (int i = 0; i < cases.length; i++) {
+            __MokaCase testCase = cases[i];
             if (!matchesFilter(testCase.className, testCase.methodName, filter)) {
                 continue;
             }
             long start = java.lang.System.nanoTime();
             java.lang.Throwable caught = null;
             try {
-                testCase.action.run();
+                runCase(i);
             } catch (java.lang.Throwable failure) {
                 caught = failure;
             }
@@ -484,10 +530,14 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
         }
 
+        long report = java.lang.System.nanoTime();
         printSummary(output, asJson, passed, failed, 0, totalTestNanos, results);
-        if (failed > 0) {
-            java.lang.System.exit(1);
+        if (launch != 0) {
+            long end = java.lang.System.nanoTime();
+            java.lang.System.err.println("moka: plain: startup " + (entered - launch)
+                    + "ms, execution " + formatMs(report - execution) + ", report " + formatMs(end - report));
         }
+        finish(args[0], output, failed);
     }
 
     private static boolean matchesFilter(java.lang.String className, java.lang.String methodName, java.lang.String filter) {
@@ -511,6 +561,15 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 }
 
 const testRunnerReportJava = `
+    private static void finish(java.lang.String path, java.io.PrintStream output, int failed) throws java.io.IOException {
+        if (failed > 0 || output.checkError()) {
+            java.lang.System.exit(1);
+        }
+        try (java.io.FileOutputStream done = new java.io.FileOutputStream(path)) {
+            done.write(1);
+        }
+    }
+
     private static final class __MokaResult {
         final java.lang.String className;
         final java.lang.String methodName;

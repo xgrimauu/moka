@@ -24,7 +24,9 @@ unfinished work out of the patch.
 Every run executes the full suite in GitHub Actions:
 
 1. Rebuild the worker and run `make test` with an explicit JDK 25 and again with
-   the managed JDK. Verify the Gson application with `moka run bench --gson`.
+   the managed JDK. Check test selection, timings and parallel reporting with
+   JUnit Jupiter using `python3 -B project/verification/test_junit.py` (requires
+   Maven Central). Verify the Gson application with `moka run bench --gson`.
    Gradle timings are for context. The regression baseline is Moka.
 2. Package all four binaries once. On macOS and Linux, each on ARM64 and x86-64,
    install the matching archive in a temporary home. The installer reads the
@@ -54,7 +56,9 @@ baseline on any target, publication stops unless an approved exception applies.
 There is no averaging across
 platforms or workflows. The 14 measurements cover scaffolding, cached builds,
 edited and fresh builds, lint, tests, first HTTP GET and JSON POST, and warm
-JSON POST. Installation times are reported separately because they depend on
+JSON POST. After every timed edit build, the benchmark runs the resulting JAR
+and checks the value from that exact edit. This validation is outside the timer.
+Installation times are reported separately because they depend on
 network throughput.
 
 Read each job summary or download `results-*` from the run. Rows marked `FAIL`

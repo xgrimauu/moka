@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -63,6 +64,13 @@ type classInfo struct {
 	ClassAnnotations  []string
 	FieldAnnotations  []string
 	MethodAnnotations []string
+	HasInterfaces     bool
+	AnnotatedMethods  []annotatedMethod
+}
+
+type annotatedMethod struct {
+	name, descriptor string
+	simpleTest       bool
 }
 
 type byteReader struct {
@@ -116,6 +124,7 @@ func (reader *byteReader) bytes(count int) ([]byte, error) {
 
 type classABIInfo struct {
 	BinaryName     string
+	Public         bool
 	SourceFile     string
 	ABIHash        string
 	AnnotationHash string
@@ -123,11 +132,11 @@ type classABIInfo struct {
 }
 
 type constPool struct {
-	utf8       []string
-	classIdx   []uint16
-	stringIdx  []uint16
-	consts     []string
-	ntDescIdx  []uint16
+	utf8      []string
+	classIdx  []uint16
+	stringIdx []uint16
+	consts    []string
+	ntDescIdx []uint16
 }
 
 func (pool *constPool) utf8At(index uint16) string {
@@ -454,6 +463,9 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 		}
 
 		if fieldFlags&accPrivate != 0 {
+			// A private field can hide an accessible inherited field. Its
+			// name affects lookup, but its value is still an implementation detail.
+			fieldABIs = append(fieldABIs, "private:"+fieldName)
 			continue
 		}
 		sort.Strings(fieldAnnotations)
@@ -669,6 +681,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 	sort.Strings(allAnnotations)
 
 	abiHasher := sha256.New()
+	writeHashBytes(abiHasher, data[4:8]) // minor (including preview) and major version
 	writeHashField(abiHasher, fmt.Sprintf("C:%d:%s:%s", classFlags, binaryName, superName))
 	writeHashField(abiHasher, strings.Join(interfaces, ","))
 	writeHashField(abiHasher, classSignature)
@@ -694,6 +707,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 
 	return classABIInfo{
 		BinaryName:     binaryName,
+		Public:         classFlags&accPublic != 0,
 		SourceFile:     sourceFile,
 		ABIHash:        hex.EncodeToString(abiHasher.Sum(nil)[:16]),
 		AnnotationHash: hex.EncodeToString(annotationHasher.Sum(nil)[:16]),
@@ -857,6 +871,10 @@ func extractDescriptorRefs(descriptor string, refs map[string]struct{}) {
 }
 
 func parseClassFile(data []byte) (classInfo, error) {
+	return parseClassForDiscovery(data, false)
+}
+
+func parseClassForDiscovery(data []byte, filtering bool) (classInfo, error) {
 	reader := byteReader{data: data}
 	majorVersion, pool, err := readClassHeader(&reader, false)
 	if err != nil {
@@ -920,6 +938,7 @@ func parseClassFile(data []byte) (classInfo, error) {
 	hasAccessibleNoArgCtr := false
 	var rawTestMethods []parsedTestMethod
 	var methodAnnotations []string
+	var annotatedMethods []annotatedMethod
 
 	for i := 0; i < int(methodCount); i++ {
 		methodFlags, err := reader.u2()
@@ -956,6 +975,13 @@ func parseClassFile(data []byte) (classInfo, error) {
 
 		if len(annotations) > 0 {
 			methodAnnotations = append(methodAnnotations, annotations...)
+			if filtering {
+				annotatedMethods = append(annotatedMethods, annotatedMethod{
+					name:       methodName,
+					descriptor: methodDesc,
+					simpleTest: methodDesc == "()V" && slices.Contains(annotations, "Lorg/junit/jupiter/api/Test;"),
+				})
+			}
 		}
 
 		isStatic := methodFlags&accStatic != 0
@@ -1012,6 +1038,8 @@ func parseClassFile(data []byte) (classInfo, error) {
 		ClassAnnotations:  classAnnotations,
 		FieldAnnotations:  fieldAnnotations,
 		MethodAnnotations: methodAnnotations,
+		HasInterfaces:     interfaceCount != 0,
+		AnnotatedMethods:  annotatedMethods,
 	}, nil
 }
 
@@ -1204,8 +1232,15 @@ func classesDirUsesReflection(classesDir string) (bool, error) {
 	return found, err
 }
 
-func discoverTests(classesDir string) (plainTests []TestMethod, junitClasses []string, err error) {
+type junitTests struct {
+	classes     []string
+	selectors   []string
+	annotations []string
+}
+
+func discoverTests(classesDir, filter string) (plainTests []TestMethod, junit junitTests, err error) {
 	parsedByName := make(map[string]classInfo)
+	displayMatches := make(map[string]bool)
 
 	err = filepath.WalkDir(classesDir, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1218,15 +1253,18 @@ func discoverTests(classesDir string) (plainTests []TestMethod, junitClasses []s
 		if readErr != nil {
 			return readErr
 		}
-		info, parseErr := parseClassFile(data)
+		info, parseErr := parseClassForDiscovery(data, filter != "")
 		if parseErr != nil {
 			return fmt.Errorf("parse %s: %w", path, parseErr)
 		}
 		parsedByName[info.BinaryName] = info
+		if filter != "" && slices.Contains(info.MethodAnnotations, junitDisplayName) && bytes.Contains(data, []byte(filter)) {
+			displayMatches[info.BinaryName] = true
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, junit, err
 	}
 
 	junitMethodAnnotations := map[string]bool{
@@ -1333,7 +1371,10 @@ func discoverTests(classesDir string) (plainTests []TestMethod, junitClasses []s
 		}
 	}
 
-	junitClasses = slices.Sorted(maps.Keys(junitClassSet))
+	junit.classes = slices.Sorted(maps.Keys(junitClassSet))
+	if filter != "" {
+		junit.narrow(filter, parsedByName, displayMatches)
+	}
 
 	for _, info := range parsedByName {
 		if !info.IsConcreteClass || len(info.TestMethods) == 0 || junitClassSet[info.BinaryName] {
@@ -1362,7 +1403,7 @@ func discoverTests(classesDir string) (plainTests []TestMethod, junitClasses []s
 	sort.SliceStable(plainTests, func(i, j int) bool {
 		return plainTests[i].ClassName < plainTests[j].ClassName
 	})
-	return plainTests, junitClasses, nil
+	return plainTests, junit, nil
 }
 
 func classpathHasClass(entries []string, classRelPath string) bool {

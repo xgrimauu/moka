@@ -176,7 +176,7 @@ Every remote dependency is pinned by commit or URL and SHA-256 in `moka.lock`. `
 
 - Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. Only setup runs `javac -version`.
 - Compilation and linting run inside a small persistent Java worker over a Unix domain socket, capped at 128 megabytes of heap with automatic idle shutdown. You never pay cold `javac` startup on every edit.
-- Incremental compilation hashes each class's public bytecode ABI and tracks class dependencies in Go. Method-body edits recompile only the edited file, while public signature changes recompile only affected dependents.
+- Moka tracks class dependencies and the signatures and constants visible to `javac`. A typical method-body edit recompiles one file and reuses compiled tests. Changes that can affect name resolution, such as adding a source file, trigger a full compile.
 - `moka test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
 - `moka lint` combines `javac -Xlint` warnings with Java abstract syntax tree rules written against `jdk.compiler` inside the same warm worker.
 - `moka build` outputs one deterministic, self-contained executable fat JAR by default.

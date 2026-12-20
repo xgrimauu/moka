@@ -24,6 +24,92 @@ type testJSONReport struct {
 	} `json:"tests"`
 }
 
+func TestIncrementalTestClasspath(t *testing.T) {
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"main", "directory", "jar", "jar with processor"} {
+		t.Run(kind, func(t *testing.T) {
+			dir, cache := t.TempDir(), t.TempDir()
+			root := dir
+			switch kind {
+			case "main":
+				// Exercise both full and incremental publication of the classpath.
+				writeJavaFile(t, dir, "src/main/A.java", "class A {}")
+				writeJavaFile(t, dir, "src/main/B.java", "class B {}")
+			case "directory":
+				root = filepath.Join(dir, "lib")
+				dir = filepath.Join(dir, "app")
+				writeJavaFile(t, dir, "moka.toml", "[dependencies]\nlib = \"../lib\"\n")
+			case "jar", "jar with processor":
+				manifest := "[dependencies]\nlib = \"./lib.jar\"\n"
+				if kind == "jar with processor" {
+					manifest += "[processors]\nproc = \"./proc.jar\"\n"
+					if err := os.WriteFile(filepath.Join(dir, "proc.jar"), buildEmptyJar(t), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeJavaFile(t, dir, "moka.toml", manifest)
+			}
+			writeJavaFile(t, dir, "src/test/LibTest.java", `package demo;
+class LibTest {
+    void testCurrent() {
+        assert Lib.value() == Integer.getInteger("value");
+        assert Lib.CONSTANT == Integer.getInteger("constant");
+    }
+}`)
+			for _, edit := range []struct {
+				body, constant string
+				cached         bool
+			}{
+				{"1", "10", false},
+				{"2", "10", kind != "jar with processor"},
+				{"2", "10", true}, // main itself is cached
+				{"2", "20", false},
+			} {
+				src := `package demo;
+public class Lib {
+    static int value() { return ` + edit.body + `; }
+    static final int CONSTANT = ` + edit.constant + `;
+}`
+				if strings.HasPrefix(kind, "jar") {
+					jar := buildTestJar(t, jdk, map[string]string{"demo/Lib.java": src}, nil)
+					if err := os.WriteFile(filepath.Join(dir, "lib.jar"), jar, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					writeJavaFile(t, root, "src/main/demo/Lib.java", src)
+				}
+				code, out, stderr := execCLI(t, cache, "", "test", "--timing", dir,
+					"--jvm-arg=-Dvalue="+edit.body, "--jvm-arg=-Dconstant="+edit.constant)
+				if code != 0 || !strings.Contains(out, "PASS demo.LibTest#testCurrent") {
+					t.Fatalf("edit %+v: code=%d stdout=%s stderr=%s", edit, code, out, stderr)
+				}
+				if strings.Contains(stderr, "(cached), runner") != edit.cached {
+					t.Errorf("edit %+v: unexpected test compilation: %s", edit, stderr)
+				}
+			}
+		})
+	}
+}
+
+func TestIncrementalTestInheritedFieldHidden(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	writeJavaFile(t, dir, "src/main/Parent.java", `class Parent { static int value = 42; }`)
+	writeJavaFile(t, dir, "src/main/Child.java", `class Child extends Parent {}`)
+	writeJavaFile(t, dir, "src/test/ChildTest.java", `class ChildTest {
+    void testInherited() { assert Child.value == 42; }
+}`)
+	if code, _, stderr := execCLI(t, cache, "", "test", dir); code != 0 {
+		t.Fatal(stderr)
+	}
+	writeJavaFile(t, dir, "src/main/Child.java", `class Child extends Parent { private static int value; }`)
+	if code, _, stderr := execCLI(t, cache, "", "test", dir); code == 0 || !strings.Contains(stderr, "private access") {
+		t.Fatalf("expected javac to reject hidden field: %d %s", code, stderr)
+	}
+}
+
 func TestCLITestOnlyReadsSrcTest(t *testing.T) {
 	cacheDir := t.TempDir()
 	projectDir := t.TempDir()
@@ -125,6 +211,37 @@ class SecretAdderTest {
 	} {
 		if !strings.Contains(stdout, expected) {
 			t.Fatalf("missing %q in output:\n%s", expected, stdout)
+		}
+	}
+}
+
+func TestPlainRunnerPackageNames(t *testing.T) {
+	project := t.TempDir()
+	for _, pkg := range []string{"cases", "index", "index_.nested"} {
+		writeJavaFile(t, project, "src/test/"+pkg+"/Example.java",
+			"package "+pkg+"; class Example { void testExample() {} }")
+	}
+	code, out, err := execCLI(t, t.TempDir(), "", "test", project)
+	if code != 0 || !strings.Contains(out, "3 passed, 0 failed") {
+		t.Fatalf("runner names shadowed test packages: %s%s", out, err)
+	}
+}
+
+func TestCLITestEarlyExitIsNotSuccess(t *testing.T) {
+	cache, dir := t.TempDir(), t.TempDir()
+	writeJavaFile(t, dir, "src/test/Example.java", `class Example {
+    void testA() { throw new AssertionError("already failed"); }
+    void testB() { System.exit(0); }
+    void testC() { throw new AssertionError("never reached"); }
+}`)
+	for _, args := range [][]string{
+		{"test", dir},
+		{"test", "--json", dir},
+		{"test", "--filter", "testB", dir},
+	} {
+		code, stdout, stderr := execCLI(t, cache, "", args...)
+		if code != 1 || !strings.Contains(stderr, "did not complete") {
+			t.Errorf("%v: expected incomplete suite, got code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
 		}
 	}
 }
@@ -234,9 +351,15 @@ class GreetTest {
 	if !strings.Contains(stderr, "moka: main ") || !strings.Contains(stderr, "test ") || !strings.Contains(stderr, "runner ") {
 		t.Fatalf("expected full timing breakdown, got %q", stderr)
 	}
+	for _, stage := range []string{"plain: startup ", "execution ", "report "} {
+		if !strings.Contains(stderr, stage) {
+			t.Errorf("missing %q in %q", stage, stderr)
+		}
+	}
 
 	// Filter by Class#method hits cache for main, test, and runner.
-	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "test", projectDir, "--filter", "GreetTest#testAlpha", "--timing")
+	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "test", projectDir, "--filter", "GreetTest#testAlpha", "--timing",
+		"--jvm-arg=-Xlog:class+load=info:stderr")
 	if exitCode != 0 {
 		t.Fatalf("filtered run failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
@@ -249,11 +372,20 @@ class GreetTest {
 	if strings.Count(stderr, "(cached") != 3 {
 		t.Fatalf("expected main, test, and runner to all be cached, got %q", stderr)
 	}
+	if !strings.Contains(stderr, "__MokaTestRunner source:") {
+		t.Fatal("expected JVM class loading diagnostics for the plain runner")
+	}
+	if strings.Contains(stderr, "__MokaTestRunner$$Lambda") {
+		t.Fatal("filtered plain run creates a lambda class for each test at startup")
+	}
 
 	// Filter with dot separator also works.
 	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "test", "--filter", "GreetTest.testBeta", projectDir)
 	if exitCode != 0 || !strings.Contains(stdout, "PASS demo.GreetTest#testBeta") || strings.Contains(stdout, "testAlpha") {
 		t.Fatalf("dot filter failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+	}
+	if strings.Contains(stderr, "startup ") {
+		t.Fatal("runner timing printed without --timing")
 	}
 
 	// Non-matching filter fails with exit 1 so typos are caught.

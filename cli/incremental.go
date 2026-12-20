@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,13 +16,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"text/scanner"
 	"time"
 )
 
-const incrementalFormatVersion = 1
+const incrementalFormatVersion = 2
 
 type IncClassInfo struct {
 	BinaryName     string   `json:"binary_name"`
+	Public         bool     `json:"public,omitempty"`
 	OwnerSource    string   `json:"owner_source"`
 	ABIHash        string   `json:"abi_hash"`
 	AnnotationHash string   `json:"annotation_hash"`
@@ -33,6 +36,15 @@ type IncState struct {
 	BuildKey   string                  `json:"build_key"`
 	FileHashes map[string]string       `json:"file_hashes"`
 	Classes    map[string]IncClassInfo `json:"classes"`
+}
+
+func (state *IncState) classpathABI() string {
+	h := sha256.New()
+	for _, name := range slices.Sorted(maps.Keys(state.Classes)) {
+		writeHashField(h, name)
+		writeHashField(h, state.Classes[name].ABIHash)
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func computeIncrementalScopeKey(jdk JDK, label string, sources []sourceFile, opts CompileOptions, tokens []string) string {
@@ -112,12 +124,10 @@ func hashSourceFiles(sources []sourceFile) map[string]string {
 	return hashes
 }
 
-func buildSourceOwnerLookup(sources []sourceFile) (pkgBaseToRel map[string]string, relToPkg map[string]string) {
-	pkgBaseToRel = make(map[string]string, len(sources))
-	relToPkg = make(map[string]string, len(sources))
+func buildSourceOwnerLookup(sources []sourceFile) map[string]string {
+	pkgBaseToRel := make(map[string]string, len(sources))
 	for _, source := range sources {
 		packageName := extractJavaPackage(source.Bytes)
-		relToPkg[source.RelPath] = packageName
 		baseName := path.Base(source.RelPath)
 		key := baseName
 		if packageName != "" {
@@ -129,7 +139,7 @@ func buildSourceOwnerLookup(sources []sourceFile) (pkgBaseToRel map[string]strin
 			pkgBaseToRel[key] = source.RelPath
 		}
 	}
-	return pkgBaseToRel, relToPkg
+	return pkgBaseToRel
 }
 
 func resolveClassOwner(relClassPath, sourceFile string, pkgBaseToRel map[string]string) string {
@@ -148,7 +158,7 @@ func resolveClassOwner(relClassPath, sourceFile string, pkgBaseToRel map[string]
 	return pkgBaseToRel[key]
 }
 
-// extractJavaPackage reads the package declaration from Java source, skipping comments and whitespace.
+// extractJavaPackage reads the package declaration, including annotated package-info.java files.
 func extractJavaPackage(source []byte) string {
 	pos, length := 0, len(source)
 	skipWSAndComments := func() {
@@ -183,6 +193,35 @@ func extractJavaPackage(source []byte) string {
 		pos = 3
 	}
 	skipWSAndComments()
+	if pos < length && source[pos] == '@' {
+		// Only scan annotated headers. Quoted values and comments may contain
+		// "package" or delimiters, and annotations can have nested arguments.
+		var s scanner.Scanner
+		s.Init(bytes.NewReader(source[pos:]))
+		s.Error = func(*scanner.Scanner, string) {} // Unknown syntax: fall back to a full build.
+		depth := 0
+		for {
+			token := s.Scan()
+			if token == scanner.EOF || s.ErrorCount != 0 {
+				return ""
+			}
+			if depth == 0 {
+				if token == scanner.Ident && s.TokenText() == "package" {
+					pos += s.Offset
+					break
+				}
+				if token == '{' || token == ';' {
+					return ""
+				}
+			}
+			switch token {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
+		}
+	}
 	if pos+7 >= length || string(source[pos:pos+7]) != "package" {
 		return ""
 	}
@@ -229,6 +268,7 @@ func scanIncClasses(dir string, pkgBaseToRel map[string]string) (map[string]IncC
 		}
 		classes[relSlash] = IncClassInfo{
 			BinaryName:     abi.BinaryName,
+			Public:         abi.Public,
 			OwnerSource:    resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
 			ABIHash:        abi.ABIHash,
 			AnnotationHash: abi.AnnotationHash,
@@ -253,7 +293,14 @@ func filterInternalRefs(refs []string, projectClasses map[string]bool) []string 
 }
 
 func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncState, error) {
-	pkgBaseToRel, _ := buildSourceOwnerLookup(sources)
+	// A partial javac invocation can lose the module descriptor and resolve
+	// names outside the module. Rebuild the module as a unit on a cache miss.
+	for _, source := range sources {
+		if path.Base(source.RelPath) == "module-info.java" {
+			return nil, nil
+		}
+	}
+	pkgBaseToRel := buildSourceOwnerLookup(sources)
 	classes, err := scanIncClasses(classesDir, pkgBaseToRel)
 	if err != nil {
 		return nil, err
@@ -307,10 +354,18 @@ func tryIncrementalCompile(
 		sourceByRel[source.RelPath] = source
 	}
 
-	var added, modified []string
+	// Bytecode records the type javac chose, not other packages searched via
+	// wildcard imports. A new source can change that choice in unrelated files.
+	if len(fileHashes) != len(prevState.FileHashes) {
+		return CompileResult{}, false, nil
+	}
+	dirtySet := make(map[string]bool)
 	for relPath, currentHash := range fileHashes {
 		prevHash, exists := prevState.FileHashes[relPath]
-		if exists && prevHash == currentHash {
+		if !exists {
+			return CompileResult{}, false, nil
+		}
+		if prevHash == currentHash {
 			continue
 		}
 		// Fall back on module-info.java or package-info.java edits.
@@ -318,23 +373,13 @@ func tryIncrementalCompile(
 		if baseName == "module-info.java" || baseName == "package-info.java" {
 			return CompileResult{}, false, nil
 		}
-		if !exists {
-			added = append(added, relPath)
-		} else {
-			modified = append(modified, relPath)
-		}
+		dirtySet[relPath] = true
 	}
-	for relPath := range prevState.FileHashes {
-		if _, exists := fileHashes[relPath]; !exists {
-			// File deleted: fall back to clean full compile for soundness.
-			return CompileResult{}, false, nil
-		}
-	}
-	if len(added) == 0 && len(modified) == 0 {
+	if len(dirtySet) == 0 || len(dirtySet)*100 > len(sources)*40 {
 		return CompileResult{}, false, nil
 	}
 
-	pkgBaseToRel, relToPkg := buildSourceOwnerLookup(sources)
+	pkgBaseToRel := buildSourceOwnerLookup(sources)
 	hasProcessors := len(inputs.ProcessorPath) > 0
 
 	// Build indexes from previous state.
@@ -379,28 +424,6 @@ func tryIncrementalCompile(
 				reverseBySource[targetSource][classInfo.OwnerSource] = true
 			}
 		}
-	}
-
-	dirtySet := make(map[string]bool)
-	for _, relPath := range modified {
-		dirtySet[relPath] = true
-	}
-	if len(added) > 0 {
-		addedPackages := make(map[string]bool)
-		for _, relPath := range added {
-			dirtySet[relPath] = true
-			addedPackages[relToPkg[relPath]] = true
-		}
-		// Include same-package files when new classes are added to catch wildcard shadowing.
-		for relPath, packageName := range relToPkg {
-			if addedPackages[packageName] {
-				dirtySet[relPath] = true
-			}
-		}
-	}
-
-	if len(dirtySet)*100 > len(sources)*40 {
-		return CompileResult{}, false, nil
 	}
 
 	tmpRoot := filepath.Join(cacheDir, "tmp")
@@ -498,31 +521,18 @@ func tryIncrementalCompile(
 			ownerClasses[classInfo.BinaryName] = classInfo
 		}
 
-		classRemoved := false
+		// Moving a class or making it public can introduce the same ambiguity
+		// without adding a source file. Resolve all names again in that case.
 		for relPath := range dirtySet {
 			prevClasses := sourceToPrevClasses[relPath]
 			compiledClasses := newBySource[relPath]
-			for prevBinaryName := range prevClasses {
-				if _, stillThere := compiledClasses[prevBinaryName]; !stillThere {
-					classRemoved = true
-					break
-				}
-			}
 			if len(prevClasses) != len(compiledClasses) {
-				if hasProcessors {
-					return CompileResult{}, false, nil
-				}
-				abiChangedSources[relPath] = true
-				continue
+				return CompileResult{}, false, nil
 			}
 			for binaryName, newClassInfo := range compiledClasses {
 				prevClassInfo, existed := prevClasses[binaryName]
-				if !existed {
-					if hasProcessors {
-						return CompileResult{}, false, nil
-					}
-					abiChangedSources[relPath] = true
-					break
+				if !existed || prevClassInfo.Public != newClassInfo.Public {
+					return CompileResult{}, false, nil
 				}
 				if hasProcessors && prevClassInfo.AnnotationHash != newClassInfo.AnnotationHash {
 					// Annotation changes can alter processor-generated classes: fall back to full compile.
@@ -530,14 +540,13 @@ func tryIncrementalCompile(
 				}
 				if prevClassInfo.ABIHash != newClassInfo.ABIHash {
 					abiChangedSources[relPath] = true
-					break
 				}
 			}
 		}
 
 		// Collect transitive dependents of any ABI-changed sources or generated classes.
 		nextDependents := collectTransitiveDependents(abiChangedSources, abiChangedGenerated, dirtySet, reverseBySource, reverseByClass)
-		if len(nextDependents) == 0 && !(round == 0 && classRemoved) {
+		if len(nextDependents) == 0 {
 			finalIncOutDir = incOutDir
 			finalNewClasses = newClasses
 			break
@@ -587,15 +596,7 @@ func tryIncrementalCompile(
 		return CompileResult{}, false, err
 	}
 
-	meta := CacheMeta{
-		SourceName:  label,
-		MainClasses: mainClasses,
-	}
-	if err := commitCacheEntry(cacheDir, stagingDir, entryDir, meta, false); err != nil {
-		return CompileResult{}, false, err
-	}
-
-	// Persist updated incremental state.
+	// Combine the unchanged and recompiled classes before publishing their ABI.
 	updatedClasses := make(map[string]IncClassInfo, len(prevState.Classes)+len(finalNewClasses))
 	projectClasses := make(map[string]bool, len(prevState.Classes)+len(finalNewClasses))
 	for relPath, classInfo := range prevState.Classes {
@@ -614,15 +615,24 @@ func tryIncrementalCompile(
 		updatedClasses[relPath] = classInfo
 	}
 
-	_ = saveIncState(cacheDir, scopeKey, &IncState{
+	state := &IncState{
 		Version:    incrementalFormatVersion,
 		BuildKey:   buildKey,
 		FileHashes: fileHashes,
 		Classes:    updatedClasses,
-	})
+	}
+	meta := CacheMeta{SourceName: label, MainClasses: mainClasses}
+	if inspectMain {
+		meta.ABI = state.classpathABI()
+	}
+	if err := commitCacheEntry(cacheDir, stagingDir, entryDir, meta, false); err != nil {
+		return CompileResult{}, false, err
+	}
+	_ = saveIncState(cacheDir, scopeKey, state)
 
 	return CompileResult{
 		BuildKey:      buildKey,
+		ABI:           meta.ABI,
 		ClassesDir:    filepath.Join(entryDir, "classes"),
 		MainClasses:   mainClasses,
 		FileCount:     len(sources),

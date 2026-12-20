@@ -1,10 +1,69 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestBuildRepairsDamagedCache(t *testing.T) {
+	for _, damage := range []string{"missing", "same size", "extra file", "invalid metadata"} {
+		t.Run(damage, func(t *testing.T) { checkCacheRepair(t, damage) })
+	}
+}
+
+func checkCacheRepair(t *testing.T, damage string) {
+	dir, cache := t.TempDir(), t.TempDir()
+	writeJavaFile(t, dir, "src/main/Hello.java", `public class Hello {
+    public static void main(String[] args) { System.out.println("hello"); }
+}`)
+	jar := filepath.Join(dir, "hello.jar")
+	build := func(t *testing.T) []byte {
+		t.Helper()
+		if code, _, stderr := execCLI(t, cache, "", "build", "-o", jar, dir); code != 0 {
+			t.Fatalf("build: %s", stderr)
+		}
+		data, err := os.ReadFile(jar)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	want := build(t)
+	matches, err := filepath.Glob(filepath.Join(cache, "builds", "*", "classes", "Hello.class"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected one cached Hello.class: %v %v", matches, err)
+	}
+	class := matches[0]
+	original, err := os.ReadFile(class)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch damage {
+	case "missing":
+		err = os.Remove(class)
+	case "same size":
+		err = os.WriteFile(class, bytes.Replace(original, []byte("hello"), []byte("wrong"), 1), 0o644)
+	case "extra file":
+		err = os.WriteFile(filepath.Join(filepath.Dir(class), "stale.txt"), []byte("stale"), 0o644)
+	case "invalid metadata":
+		err = os.WriteFile(filepath.Join(filepath.Dir(class), "..", "meta.json"), []byte("{"), 0o644)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := build(t); !bytes.Equal(got, want) {
+		t.Error("rebuild used damaged cached outputs")
+	}
+	if code, out, stderr := execCLI(t, cache, "", "run", jar); code != 0 || strings.TrimSpace(out) != "hello" {
+		t.Errorf("rebuilt jar: code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	if code, _, stderr := execCLI(t, cache, "", "build", "--timing", "-o", jar, dir); code != 0 || !strings.Contains(stderr, "(cached)") {
+		t.Errorf("repaired entry was not reused: %d %s", code, stderr)
+	}
+}
 
 func TestComputeBuildKeySensitivity(t *testing.T) {
 	jdk21 := JDK{Fingerprint: "jdk-21"}
@@ -98,6 +157,19 @@ func TestCacheCommitLoadOverwriteAndCorruption(t *testing.T) {
 	classBytes, _ = os.ReadFile(filepath.Join(classesDir, "Hello.class"))
 	if string(classBytes) != "v2" {
 		t.Fatalf("expected v2 after overwrite, got %q", classBytes)
+	}
+
+	// A damaged ABI could otherwise point downstream compilations at stale tests.
+	metaPath := filepath.Join(entryDir, "meta.json")
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, append(raw[:len(raw)-1], `,"abi":"wrong"}`...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := loadCacheEntry(entryDir); ok {
+		t.Fatal("expected cache miss on corrupted ABI")
 	}
 
 	// Corrupted meta.json is treated as cache miss.

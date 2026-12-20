@@ -101,14 +101,17 @@ def child(args, cwd, env, seconds, *, disposable=False):
                 proc.wait(timeout=2)
 
 
-def http(path, env, echo):
+def java_command(env):
     home = env.get("MOKA_JAVA_HOME") or env.get("JAVA_HOME")
-    java = Path(home) / "bin/java" if home else "java"
+    return Path(home) / "bin/java" if home else "java"
+
+
+def http(path, env, echo):
     expected = {"name": "moka", "count": 42} if echo else b"ok"
     payload = json.dumps(expected).encode() if echo else None
     mime = "application/json" if echo else "text/plain"
     # Keep delayed TCP acknowledgments from dominating tiny keep-alive responses.
-    args = [java, "-Dsun.net.httpserver.nodelay=true", "-jar", "toy.jar"]
+    args = [java_command(env), "-Dsun.net.httpserver.nodelay=true", "-jar", "toy.jar"]
     start = perf_counter()
     # This fixture has no persistent state. Reap it immediately after the final
     # response instead of timing a JVM shutdown grace period between samples.
@@ -189,8 +192,17 @@ class Version:
             return http(path, self.env, app == "json")
         if task == "edit":
             # Never toggle between cached source hashes.
-            (path / "src/main/Main.java").write_text(BASIC % (1000 + index))
-            return {"basic edit build": self.run(path, "build")}
+            expected = 1000 + index
+            (path / "src/main/Main.java").write_text(BASIC % expected)
+            elapsed = self.run(path, "build")
+            # A structurally valid JAR can still contain the previous edit.
+            # Execute it outside the build timer, including during warmup.
+            with child([java_command(self.env), "-jar", "toy.jar"], path, self.env, 15) as proc:
+                output, _ = proc.communicate()
+                if proc.returncode or output.strip() != str(expected).encode():
+                    raise RuntimeError(f"{path}: edited JAR expected {expected}, "
+                                       f"got {output!r} (exit {proc.returncode})")
+            return {"basic edit build": elapsed}
         return {f"{app} {task}": self.run(path, task)}
 
 

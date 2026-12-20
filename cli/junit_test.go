@@ -117,7 +117,7 @@ class PlainStageOneTest {
 		t.Fatalf("compile test failed: %v", err)
 	}
 
-	plainTests, junitClasses, err := discoverTests(testResult.ClassesDir)
+	plainTests, junit, err := discoverTests(testResult.ClassesDir, "")
 	if err != nil {
 		t.Fatalf("discoverTests failed: %v", err)
 	}
@@ -129,11 +129,30 @@ class PlainStageOneTest {
 		"demo.NestedOnlyTest",
 		"demo.ParamOnlyTest",
 	}
-	if !reflect.DeepEqual(junitClasses, expectedJUnit) {
-		t.Fatalf("unexpected junitClasses:\n got: %v\nwant: %v", junitClasses, expectedJUnit)
+	if !reflect.DeepEqual(junit.classes, expectedJUnit) {
+		t.Fatalf("unexpected junitClasses:\n got: %v\nwant: %v", junit.classes, expectedJUnit)
 	}
 	if len(plainTests) != 1 || plainTests[0].ClassName != "demo.PlainStageOneTest" || plainTests[0].MethodName != "testPlainOnly" {
 		t.Fatalf("unexpected plainTests: %+v", plainTests)
+	}
+	for _, tc := range []struct {
+		filter string
+		want   []string
+	}{
+		{"DirectJUnitTest#testAdds", []string{"demo.DirectJUnitTest#testAdds"}},
+		{"demo.DirectJUnitTest.testAdds", []string{"demo.DirectJUnitTest#testAdds"}},
+		{"DirectJUnitTest#test", []string{"demo.DirectJUnitTest"}},
+		{"ConcreteContractTest#contractHolds", []string{"demo.ConcreteContractTest"}},
+		{"NestedOnlyTest", []string{"demo.NestedOnlyTest"}},
+		{"demo.ParamOnlyTest#checks", []string{"demo.ParamOnlyTest"}},
+		{"MetaAnnotatedTest#runsViaMeta", []string{"demo.MetaAnnotatedTest"}},
+		{"Test", nil},
+		{"contractHolds", nil},
+	} {
+		_, filtered, err := discoverTests(testResult.ClassesDir, tc.filter)
+		if err != nil || !reflect.DeepEqual(filtered.selectors, tc.want) {
+			t.Errorf("filter %q: selectors = %v, want %v (err=%v)", tc.filter, filtered.selectors, tc.want, err)
+		}
 	}
 
 	// Running moka test without LauncherFactory on classpath gives an actionable error.

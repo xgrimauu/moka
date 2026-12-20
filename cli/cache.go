@@ -9,10 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"time"
 )
 
-const cacheFormatVersion = "moka-cache-v4"
+const cacheFormatVersion = "moka-cache-v6"
 
 type sourceFile struct {
 	AbsPath string
@@ -23,6 +22,8 @@ type sourceFile struct {
 type CacheMeta struct {
 	SourceName  string          `json:"source_name"`
 	MainClasses []MainCandidate `json:"main_classes"`
+	ABI         string          `json:"abi,omitempty"`
+	Outputs     string          `json:"outputs_sha256"`
 }
 
 func resolveCacheDir() (string, error) {
@@ -85,26 +86,54 @@ func buildCacheEntryDir(cacheDir, buildKey string) string {
 	return filepath.Join(cacheDir, "builds", buildKey)
 }
 
+// WalkDir visits paths in lexical order. Include generated resources as well
+// as classes so a cache hit represents the complete compiler output.
+func hashOutputs(dir, abi string) (string, error) {
+	h := sha256.New()
+	writeHashField(h, abi)
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		if path == dir || !entry.Type().IsRegular() {
+			return fmt.Errorf("unexpected compiler output: %s", path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		writeHashField(h, path[len(dir)+1:])
+		writeHashBytes(h, data)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func loadCacheEntry(entryDir string) (CacheMeta, string, bool) {
 	classesDir := filepath.Join(entryDir, "classes")
-	metaPath := filepath.Join(entryDir, "meta.json")
-
-	info, err := os.Stat(classesDir)
-	if err != nil || !info.IsDir() {
-		return CacheMeta{}, "", false
-	}
-	rawMeta, err := os.ReadFile(metaPath)
+	rawMeta, err := os.ReadFile(filepath.Join(entryDir, "meta.json"))
 	if err != nil {
 		return CacheMeta{}, "", false
 	}
 	var meta CacheMeta
-	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+	if err := json.Unmarshal(rawMeta, &meta); err != nil || meta.Outputs == "" {
+		return CacheMeta{}, "", false
+	}
+	if digest, err := hashOutputs(classesDir, meta.ABI); err != nil || digest != meta.Outputs {
 		return CacheMeta{}, "", false
 	}
 	return meta, classesDir, true
 }
 
 func commitCacheEntry(cacheDir, tempDir, entryDir string, meta CacheMeta, overwrite bool) error {
+	digest, err := hashOutputs(filepath.Join(tempDir, "classes"), meta.ABI)
+	if err != nil {
+		return fmt.Errorf("hash compiler outputs: %w", err)
+	}
+	meta.Outputs = digest
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("encode cache metadata: %w", err)
@@ -117,15 +146,18 @@ func commitCacheEntry(cacheDir, tempDir, entryDir string, meta CacheMeta, overwr
 		return fmt.Errorf("create cache builds dir: %w", err)
 	}
 
-	if overwrite {
-		if _, err := os.Stat(entryDir); err == nil {
-			trashDir := filepath.Join(cacheDir, "tmp", fmt.Sprintf("old-%d-%d", os.Getpid(), time.Now().UnixNano()))
-			_ = os.RemoveAll(trashDir)
-			if err := os.Rename(entryDir, trashDir); err == nil {
-				_ = os.RemoveAll(trashDir)
-			} else {
-				_ = os.RemoveAll(entryDir)
+	if _, err := os.Lstat(entryDir); err == nil {
+		if !overwrite {
+			if _, _, valid := loadCacheEntry(entryDir); valid {
+				return os.RemoveAll(tempDir)
 			}
+		}
+		// Move damaged entries aside only once a replacement is ready.
+		old := tempDir + "-old"
+		if err := os.Rename(entryDir, old); err == nil {
+			defer os.RemoveAll(old)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("replace cache entry: %w", err)
 		}
 	}
 

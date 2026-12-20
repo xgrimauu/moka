@@ -60,6 +60,8 @@ jobs:
           ./cli/moka setup
           make test
           ./cli/moka daemon stop
+      - name: Check discovery and reporting with JUnit Jupiter
+        run: python3 -B project/verification/test_junit.py
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.7.1"

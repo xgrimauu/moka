@@ -82,6 +82,50 @@ public class Greeter {
 	}
 }
 
+func TestIncrementalAnnotatedPackages(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	for _, pkg := range []string{"a", "b"} {
+		writeJavaFile(t, dir, "src/main/"+pkg+"/package-info.java", `@Deprecated package `+pkg+`;`)
+	}
+	writeJavaFile(t, dir, "src/main/a/Main.java", `package a;
+public class Main {
+    public static void main(String[] args) {
+        assert Main.class.getPackage().isAnnotationPresent(Deprecated.class);
+        assert b.Helper.class.getPackage().isAnnotationPresent(Deprecated.class);
+        System.out.println(b.Helper.value());
+    }
+}`)
+	for _, value := range []string{"1", "2"} {
+		writeJavaFile(t, dir, "src/main/b/Helper.java", `package b;
+public class Helper { public static int value() { return `+value+`; } }`)
+		code, stdout, stderr := execCLI(t, cache, "", "run", "--timing", "--jvm-arg=-ea", dir)
+		if code != 0 || strings.TrimSpace(stdout) != value {
+			t.Fatalf("run: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if value == "2" && !strings.Contains(stderr, "1/4 files") {
+			t.Fatalf("expected only Helper.java to recompile: %s", stderr)
+		}
+	}
+}
+
+func TestIncrementalPreservesModuleDescriptor(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	writeJavaFile(t, dir, "src/main/module-info.java", `module example { exports example; }`)
+	writeJavaFile(t, dir, "src/main/example/Other.java", `package example; class Other {}`)
+	for _, value := range []string{"1", "2"} {
+		out := t.TempDir()
+		writeJavaFile(t, dir, "src/main/example/Lib.java", `package example;
+public class Lib { public int value() { return `+value+`; } }`)
+		code, _, stderr := execCLI(t, cache, "", "build", "--timing", "-o", out, dir)
+		if code != 0 {
+			t.Fatal(stderr)
+		}
+		if _, err := os.Stat(filepath.Join(out, "module-info.class")); err != nil {
+			t.Fatalf("missing module descriptor: %v; %s", err, stderr)
+		}
+	}
+}
+
 func TestIncrementalABIChangePropagatesToDependents(t *testing.T) {
 	cacheDir := t.TempDir()
 	jdk, err := detectJDK()
@@ -205,6 +249,43 @@ public class Constants {
 	}
 }
 
+func TestIncrementalNewTypeMatchesCleanCompile(t *testing.T) {
+	for _, change := range []string{"add file", "move package", "make public"} {
+		t.Run(change, func(t *testing.T) {
+			dir, cache := t.TempDir(), t.TempDir()
+			writeJavaFile(t, dir, "src/main/Main.java", `import a.*;
+import b.*;
+class Main { Message m; }`)
+			writeJavaFile(t, dir, "src/main/a/Message.java", "package a; public class Message {}")
+			writeJavaFile(t, dir, "src/main/b/Other.java", "package b; public class Other {}")
+			// Leave enough unrelated files to exercise the incremental path.
+			for _, name := range []string{"One", "Two", "Three", "Four"} {
+				writeJavaFile(t, dir, "src/main/"+name+".java", "class "+name+" {}")
+			}
+			if change == "move package" {
+				writeJavaFile(t, dir, "src/main/Message.java", "package c; public class Message {}")
+			} else if change == "make public" {
+				writeJavaFile(t, dir, "src/main/Message.java", "package b; class Message {}")
+			}
+			build := func(cache string, flags ...string) (int, string) {
+				args := []string{"build", "-o", filepath.Join(dir, "app.jar"), dir}
+				code, _, stderr := execCLI(t, cache, "", append(args, flags...)...)
+				return code, stderr
+			}
+			if code, stderr := build(cache); code != 0 {
+				t.Fatal(stderr)
+			}
+			writeJavaFile(t, dir, "src/main/Message.java", "package b; public class Message {}")
+			if code, stderr := build(t.TempDir(), "--no-cache", "--no-daemon"); code == 0 || !strings.Contains(stderr, "Main.java") {
+				t.Fatalf("clean build should reject ambiguous Message: %d %s", code, stderr)
+			}
+			if code, stderr := build(cache, "--timing"); code == 0 || !strings.Contains(stderr, "Main.java") {
+				t.Fatalf("incremental build disagrees with clean javac: %d %s", code, stderr)
+			}
+		})
+	}
+}
+
 func TestIncrementalFileDeletionFallsBackSoundly(t *testing.T) {
 	cacheDir := t.TempDir()
 	jdk, err := detectJDK()
@@ -286,6 +367,10 @@ func TestExtractJavaPackage(t *testing.T) {
 	}{
 		{"package com.example.app;\nclass A {}", "com.example.app"},
 		{"// comment\n/* block\npackage fake; */\npackage foo.bar;\nclass B {}", "foo.bar"},
+		{"@NullMarked\npackage org.jsoup;\nimport org.jspecify.annotations.NullMarked;", "org.jsoup"},
+		{`@x.A(values = {"package fake;", ")", "\""}, nested = @B(')'))
+		  /* package wrong; */ @Deprecated package a /* comment */ . b;`, "a.b"},
+		{`@Foo("package wrong;") class Plain {}`, ""},
 		{"public class DefaultPkg {}", ""},
 		{"packageName = 1;", ""},
 	}

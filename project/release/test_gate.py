@@ -3,14 +3,16 @@
 import hashlib
 import io
 import os
+import subprocess
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
-from check import SAMPLES, WARMUPS, compare, policy
+from check import SAMPLES, WARMUPS, Version, compare, policy
 
 
 class Timings:
@@ -25,6 +27,26 @@ class Timings:
 
 
 class GateTest(unittest.TestCase):
+    def test_edit_rejects_stale_executable_jar(self):
+        with TemporaryDirectory() as work, ExitStack() as cleanup:
+            root = Path(work)
+            web = root / "web"
+            (web / "src/main").mkdir(parents=True)
+            (web / "moka.toml").write_text('name = "web"\n')
+            # Simulate a build that always packages the very first version.
+            cli = root / "moka"
+            cli.write_text('#!/bin/sh\nif [ "$1" = build ]; then cp ../../old.jar toy.jar; fi\n')
+            cli.chmod(0o755)
+            version = Version(root / "bench", cli, web, None, cleanup)
+            home = os.environ.get("MOKA_JAVA_HOME") or os.environ.get("JAVA_HOME")
+            javac = Path(home) / "bin/javac" if home else "javac"
+            subprocess.run([javac, "-d", root, version.root / "basic/src/main/Main.java"], check=True)
+            with ZipFile(root / "old.jar", "w") as jar:
+                jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: Main\n\n")
+                jar.write(root / "Main.class", "Main.class")
+            with self.assertRaisesRegex(RuntimeError, "expected 1007"):
+                version.sample("basic", "edit", 7)
+
     def test_baselines(self):
         policy.load()  # Check the proposed configuration even when timing uses the base policy.
         rules = {"reference": "v0.4.0", "maximum_regression": 15}
