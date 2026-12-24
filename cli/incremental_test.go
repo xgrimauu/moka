@@ -209,6 +209,189 @@ public class Constants {
 	}
 }
 
+// javac inlines a constant into a case label or an annotation value without referencing its class,
+// so the users must be found by name.
+func TestIncrementalRecompilesInlinedConstantUsers(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	constsPath := writeJavaFile(t, projDir, "src/main/app/Consts.java", "package app;\npublic class Consts { public static final int N = 1; public static final String V = \"v1\"; }\n")
+	writeJavaFile(t, projDir, "src/main/app/Label.java", `package app;
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+public @interface Label { String value(); }
+`)
+	writeJavaFile(t, projDir, "src/main/app/Switcher.java", `package app;
+public class Switcher {
+    public static String name(int code) { switch (code) { case Consts.N: return "match"; default: return "miss"; } }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/Annotated.java", "package app;\npublic class Annotated { @Label(Consts.V) public void run() {} }\n")
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) throws Exception {
+        System.out.println(Switcher.name(2) + " " + Annotated.class.getMethod("run").getAnnotation(Label.class).value());
+    }
+}
+`)
+	for _, className := range []string{"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(constsPath, []byte("package app;\npublic class Consts { public static final int N = 2; public static final String V = \"v2\"; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
+	if err != nil {
+		t.Fatalf("compile after constant change: %v", err)
+	}
+	if !result.Incremental {
+		t.Fatalf("expected an incremental compile, got incremental=%v compiled=%d/%d", result.Incremental, result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, BuildInputs{})
+	if got := runJava(t, jdk, "-cp", result.ClassesDir, "app.Main"); got != "match v2" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// A static import spells the owner's name; an inherited qualifier spells only the subtype's.
+func TestIncrementalRecompilesStaticImportAndInheritedConstantUsers(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	constsPath := writeJavaFile(t, projDir, "src/main/app/Consts.java", "package app;\npublic class Consts { public static final int N = 1; }\n")
+	writeJavaFile(t, projDir, "src/main/app/Sub.java", "package app;\npublic class Sub extends Consts {}\n")
+	writeJavaFile(t, projDir, "src/main/app/StaticUser.java", `package app;
+import static app.Consts.N;
+public class StaticUser {
+    public static String name(int code) { switch (code) { case N: return "match"; default: return "miss"; } }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/SubUser.java", `package app;
+public class SubUser {
+    public static String name(int code) { switch (code) { case Sub.N: return "match"; default: return "miss"; } }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(StaticUser.name(2) + " " + SubUser.name(2)); }
+}
+`)
+	for _, className := range []string{"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(constsPath, []byte("package app;\npublic class Consts { public static final int N = 2; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
+	if err != nil {
+		t.Fatalf("compile after constant change: %v", err)
+	}
+	if !result.Incremental {
+		t.Fatalf("expected an incremental compile, got incremental=%v compiled=%d/%d", result.Incremental, result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, BuildInputs{})
+	if got := runJava(t, jdk, "-cp", result.ClassesDir, "app.Main"); got != "match match" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// Sub.N in a case label changes when Sub's superclass changes, or when Sub gains its own N that
+// shadows the inherited one, though no existing constant changed.
+func TestIncrementalRecompilesInheritedConstantUsersOnHierarchyEdit(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/A.java", "package app;\npublic class A { public static final int N = 1; }\n")
+	writeJavaFile(t, projDir, "src/main/app/B.java", "package app;\npublic class B { public static final int N = 2; }\n")
+	subPath := writeJavaFile(t, projDir, "src/main/app/Sub.java", "package app;\npublic class Sub extends A {}\n")
+	writeJavaFile(t, projDir, "src/main/app/SubUser.java", `package app;
+public class SubUser {
+    public static String name(int code) { switch (code) { case Sub.N: return "match"; default: return "miss"; } }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(SubUser.name(2) + " " + SubUser.name(3)); }
+}
+`)
+	for _, className := range []string{"F1", "F2", "F3", "F4", "F5"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	for _, step := range []struct{ sub, want string }{
+		{"package app;\npublic class Sub extends B {}\n", "match miss"},
+		{"package app;\npublic class Sub extends B { public static final int N = 3; }\n", "miss match"},
+	} {
+		if err := os.WriteFile(subPath, []byte(step.sub), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
+		if err != nil {
+			t.Fatalf("compile %q: %v", step.sub, err)
+		}
+		if !result.Incremental {
+			t.Fatalf("%q: expected an incremental compile, got incremental=%v compiled=%d/%d", step.sub, result.Incremental, result.CompiledFiles, result.FileCount)
+		}
+		assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, BuildInputs{})
+		if got := runJava(t, jdk, "-cp", result.ClassesDir, "app.Main"); got != step.want {
+			t.Fatalf("%q: got %q, want %q", step.sub, got, step.want)
+		}
+	}
+}
+
+// Sub.Inner.N reaches a member class of Consts through Sub, a subtype of its enclosing class, and
+// names neither Consts nor a class that references it.
+func TestIncrementalRecompilesMemberClassConstantUsersThroughSubtype(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	constsPath := writeJavaFile(t, projDir, "src/main/app/Consts.java", "package app;\npublic class Consts { public static class Inner { public static final int N = 1; } }\n")
+	subPath := writeJavaFile(t, projDir, "src/main/app/Sub.java", "package app;\npublic class Sub extends Consts {}\n")
+	writeJavaFile(t, projDir, "src/main/app/SubUser.java", `package app;
+public class SubUser {
+    public static String name(int code) { switch (code) { case Sub.Inner.N: return "match"; default: return "miss"; } }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(SubUser.name(2) + " " + SubUser.name(3)); }
+}
+`)
+	for _, className := range []string{"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	for _, step := range []struct{ path, source, want string }{
+		{constsPath, "package app;\npublic class Consts { public static class Inner { public static final int N = 2; } }\n", "match miss"},
+		// A new member class of Sub shadows the inherited Consts.Inner.
+		{subPath, "package app;\npublic class Sub extends Consts { public static class Inner { public static final int N = 3; } }\n", "miss match"},
+	} {
+		if err := os.WriteFile(step.path, []byte(step.source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
+		if err != nil {
+			t.Fatalf("compile %q: %v", step.source, err)
+		}
+		if !result.Incremental {
+			t.Fatalf("%q: expected an incremental compile, got incremental=%v compiled=%d/%d", step.source, result.Incremental, result.CompiledFiles, result.FileCount)
+		}
+		assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, BuildInputs{})
+		if got := runJava(t, jdk, "-cp", result.ClassesDir, "app.Main"); got != step.want {
+			t.Fatalf("%q: got %q, want %q", step.source, got, step.want)
+		}
+	}
+}
+
 func TestIncrementalFileDeletionFallsBackSoundly(t *testing.T) {
 	cacheDir := t.TempDir()
 	jdk, err := detectJDK()

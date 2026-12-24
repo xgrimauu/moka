@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const incrementalFormatVersion = 3
+const incrementalFormatVersion = 4
 
 type IncClassInfo struct {
 	BinaryName     string   `json:"binary_name"`
@@ -28,6 +28,10 @@ type IncClassInfo struct {
 	ABIHash        string   `json:"abi_hash"`
 	AnnotationHash string   `json:"annotation_hash"`
 	Refs           []string `json:"refs,omitempty"`
+	// Supers lists the project's classes among the superclass and interfaces.
+	Supers []string `json:"supers,omitempty"`
+	// DeclaresConstants is set when the class has a non-private compile-time constant.
+	DeclaresConstants bool `json:"declares_constants,omitempty"`
 }
 
 type IncState struct {
@@ -366,11 +370,13 @@ func readIncClassInfo(filePath, relSlash string, pkgBaseToRel map[string]string)
 		return IncClassInfo{}, fmt.Errorf("parse ABI for %s: %w", relSlash, err)
 	}
 	return IncClassInfo{
-		BinaryName:     abi.BinaryName,
-		OwnerSource:    resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
-		ABIHash:        abi.ABIHash,
-		AnnotationHash: abi.AnnotationHash,
-		Refs:           abi.Refs,
+		BinaryName:        abi.BinaryName,
+		OwnerSource:       resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
+		ABIHash:           abi.ABIHash,
+		AnnotationHash:    abi.AnnotationHash,
+		Refs:              abi.Refs,
+		Supers:            abi.Supers,
+		DeclaresConstants: len(abi.Constants) > 0,
 	}, nil
 }
 
@@ -396,6 +402,7 @@ func buildFullIncState(buildKey, classesDir string, sources []sourceFile, hasPro
 	}
 	for relClassPath, info := range classes {
 		info.Refs = filterInternalRefs(info.Refs, projectClasses)
+		info.Supers = filterInternalRefs(info.Supers, projectClasses)
 		classes[relClassPath] = info
 	}
 	var annotationHashes map[string]string
@@ -611,6 +618,8 @@ func tryIncrementalCompile(
 	usedWorker := false
 	// Binary names of dirty sources' classes whose ABI differs from the previous build.
 	abiChangedClasses := make(map[string]bool)
+	// Dirty sources whose constants were compared already; a later round compiles them the same way.
+	constantsChecked := make(map[string]bool)
 
 	for round := 0; ; round++ {
 		dirtyRelPaths := slices.Sorted(maps.Keys(dirtySet))
@@ -642,6 +651,13 @@ func tryIncrementalCompile(
 		compiledClasses, consistent, err = inspectRoundOutput(roundOutputDir, prevClassesDir, prevState.Classes, dirtySet, pkgBaseToRel)
 		if err != nil || !consistent {
 			return CompileResult{}, false, nil
+		}
+		uncheckedConstants := make(map[string]bool)
+		for relPath := range dirtySet {
+			if !constantsChecked[relPath] {
+				constantsChecked[relPath] = true
+				uncheckedConstants[relPath] = true
+			}
 		}
 
 		// Check ABI and annotation changes for every dirty source.
@@ -694,7 +710,21 @@ func tryIncrementalCompile(
 			}
 		}
 
+		// javac inlines constants into case labels and annotation values without referencing the
+		// owner class, so the reverse graph misses those users. They count as ABI-changed: annotation
+		// values are part of their ABI.
+		constantClasses, err := constantChangedClasses(uncheckedConstants, sourceToPrevClasses, newBySource, prevClassesDir, roundOutputDir)
+		if err != nil {
+			return CompileResult{}, false, nil
+		}
+		// Generated sources are not scanned, and a generated user holds no reference to its constant.
+		if hasProcessors && len(constantClasses) > 0 {
+			return CompileResult{}, false, nil
+		}
+		constantUsers := inlinedConstantUsers(constantClasses, sources, dirtySet, prevState.Classes, sourceToPrevClasses, reverseBySource)
+		maps.Copy(abiChangedSources, constantUsers)
 		nextDependents := collectTransitiveDependents(abiChangedSources, dirtySet, reverseBySource)
+		maps.Copy(nextDependents, constantUsers)
 		if len(nextDependents) == 0 && (round == 1 || !classRemoved) {
 			break
 		}
@@ -771,6 +801,7 @@ func tryIncrementalCompile(
 	}
 	for relPath, classInfo := range compiledClasses {
 		classInfo.Refs = filterInternalRefs(classInfo.Refs, projectClasses)
+		classInfo.Supers = filterInternalRefs(classInfo.Supers, projectClasses)
 		updatedClasses[relPath] = classInfo
 	}
 
@@ -925,6 +956,144 @@ func removeOwnedClasses(classesDir string, prevClasses map[string]IncClassInfo, 
 		}
 	}
 	return nil
+}
+
+// constantChangedClasses returns, mapped to their sources, the classes of the given dirty sources
+// that may change what a constant use such as Consts.N or Sub.Inner.N compiles to: the class is
+// new (a member class can shadow an inherited one) or was removed, or compared with its previous
+// class file its non-private constants (added ones too, which can shadow an inherited one), access
+// flags, superclass or interfaces changed. Only classes whose ABI changed are read, from the
+// previous entry and the round's output.
+func constantChangedClasses(dirtySources map[string]bool, sourceToPrevClasses, newBySource map[string]map[string]IncClassInfo, prevClassesDir, roundOutputDir string) (map[string]string, error) {
+	changed := make(map[string]string)
+	for relPath := range dirtySources {
+		for binaryName := range newBySource[relPath] {
+			if _, existed := sourceToPrevClasses[relPath][binaryName]; !existed && !isLocalOrAnonymous(binaryName) {
+				changed[binaryName] = relPath
+			}
+		}
+		for binaryName, prevInfo := range sourceToPrevClasses[relPath] {
+			if isLocalOrAnonymous(binaryName) {
+				continue
+			}
+			newInfo, compiled := newBySource[relPath][binaryName]
+			if !compiled {
+				changed[binaryName] = relPath
+				continue
+			}
+			if newInfo.ABIHash == prevInfo.ABIHash {
+				continue
+			}
+			classPath := filepath.FromSlash(strings.ReplaceAll(binaryName, ".", "/")) + ".class"
+			prevABI, err := readClassABI(filepath.Join(prevClassesDir, classPath))
+			if err != nil {
+				return nil, err
+			}
+			newABI, err := readClassABI(filepath.Join(roundOutputDir, classPath))
+			if err != nil {
+				return nil, err
+			}
+			if prevABI.Hierarchy != newABI.Hierarchy || !maps.Equal(prevABI.Constants, newABI.Constants) {
+				changed[binaryName] = relPath
+			}
+		}
+	}
+	return changed, nil
+}
+
+// isLocalOrAnonymous reports whether binaryName is a local or anonymous class ($1Local, $1), which
+// no other file can name.
+func isLocalOrAnonymous(binaryName string) bool {
+	dollar := strings.LastIndexByte(binaryName, '$')
+	return dollar >= 0 && dollar+1 < len(binaryName) && binaryName[dollar+1] >= '0' && binaryName[dollar+1] <= '9'
+}
+
+func readClassABI(classPath string) (classABIInfo, error) {
+	data, err := os.ReadFile(classPath)
+	if err != nil {
+		return classABIInfo{}, err
+	}
+	return parseClassABI(data)
+}
+
+// inlinedConstantUsers returns the clean sources that may hold an inlined copy of a constant of
+// constantClasses: those whose text spells, as an identifier, the top-level name of a possible
+// qualifier. A case label or annotation value from another file names a constant through its
+// class or a subtype that inherits it, qualified, imported or statically imported, and each of
+// these spells the top-level name. The qualifiers are constantClasses, the dependents that declare
+// constants (they may derive one from a changed constant, as in Other.M = Consts.N + 1), and the
+// subtypes of both. Matches in comments and strings only add files to recompile.
+func inlinedConstantUsers(constantClasses map[string]string, sources []sourceFile, dirtySet map[string]bool, prevClasses map[string]IncClassInfo, sourceToPrevClasses map[string]map[string]IncClassInfo, reverseBySource map[string]map[string]bool) map[string]bool {
+	if len(constantClasses) == 0 {
+		return nil
+	}
+	constantSources := make(map[string]bool)
+	qualifiers := make([]string, 0, len(constantClasses))
+	for binaryName, relPath := range constantClasses {
+		constantSources[relPath] = true
+		qualifiers = append(qualifiers, binaryName)
+	}
+	// The dependents are recompiled anyway, so they need no scan.
+	dependents := collectTransitiveDependents(constantSources, nil, reverseBySource)
+	for dependent := range dependents {
+		for binaryName, classInfo := range sourceToPrevClasses[dependent] {
+			if classInfo.DeclaresConstants {
+				qualifiers = append(qualifiers, binaryName)
+			}
+		}
+	}
+	subtypes := make(map[string][]string)
+	for _, classInfo := range prevClasses {
+		for _, super := range classInfo.Supers {
+			subtypes[super] = append(subtypes[super], classInfo.BinaryName)
+		}
+	}
+	names := make(map[string]bool)
+	seen := make(map[string]bool)
+	for len(qualifiers) > 0 {
+		binaryName := qualifiers[len(qualifiers)-1]
+		qualifiers = qualifiers[:len(qualifiers)-1]
+		if seen[binaryName] || isLocalOrAnonymous(binaryName) {
+			continue
+		}
+		seen[binaryName] = true
+		// A top-level class whose name holds $ is spelled whole; a nested one through its top-level name.
+		simpleName := binaryName[strings.LastIndexByte(binaryName, '.')+1:]
+		names[simpleName] = true
+		if dollar := strings.IndexByte(simpleName, '$'); dollar > 0 {
+			names[simpleName[:dollar]] = true
+		}
+		qualifiers = append(qualifiers, subtypes[binaryName]...)
+		// A member class is also reached through the subtypes of its enclosing classes (Sub.Inner.N).
+		if dollar := strings.LastIndexByte(binaryName, '$'); dollar > 0 {
+			qualifiers = append(qualifiers, binaryName[:dollar])
+		}
+	}
+	users := make(map[string]bool)
+	for _, source := range sources {
+		if !dirtySet[source.RelPath] && !dependents[source.RelPath] && mentionsIdentifier(source.Bytes, names) {
+			users[source.RelPath] = true
+		}
+	}
+	return users
+}
+
+// mentionsIdentifier reports whether source holds one of names as a whole identifier.
+func mentionsIdentifier(source []byte, names map[string]bool) bool {
+	for pos := 0; pos < len(source); {
+		if !isJavaIdentByte(source[pos]) {
+			pos++
+			continue
+		}
+		start := pos
+		for pos < len(source) && isJavaIdentByte(source[pos]) {
+			pos++
+		}
+		if names[string(source[start:pos])] {
+			return true
+		}
+	}
+	return false
 }
 
 func collectTransitiveDependents(

@@ -120,6 +120,13 @@ type classABIInfo struct {
 	ABIHash        string
 	AnnotationHash string
 	Refs           []string
+	// Constants maps each non-private field with a ConstantValue attribute to its flags, descriptor and value.
+	Constants map[string]string
+	// Hierarchy holds the access flags (as declared, for a nested class), superclass and interfaces:
+	// with Constants, what decides which constant a name such as Sub.N resolves to and who may use it.
+	Hierarchy string
+	// Supers lists the superclass and the interfaces.
+	Supers []string
 }
 
 type constPool struct {
@@ -469,6 +476,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 		return classABIInfo{}, err
 	}
 	var fieldABIs []string
+	var constants map[string]string
 	for i := 0; i < int(fieldCount); i++ {
 		fieldFlags, err := reader.u2()
 		if err != nil {
@@ -515,6 +523,12 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 
 		if fieldFlags&accPrivate != 0 {
 			continue
+		}
+		if fieldConstValue != "" {
+			if constants == nil {
+				constants = make(map[string]string)
+			}
+			constants[fieldName] = fmt.Sprintf("%d:%s:%s", fieldFlags, fieldDesc, fieldConstValue)
 		}
 		sort.Strings(fieldAnnotations)
 		fieldABIs = append(fieldABIs, fmt.Sprintf("F:%d:%s:%s:%s:%s:%s", fieldFlags, fieldName, fieldDesc, fieldSignature, fieldConstValue, strings.Join(fieldAnnotations, ",")))
@@ -626,6 +640,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 	// Class attributes.
 	var sourceFile, classSignature string
 	var classAnnotations, innerClasses, permittedSubclasses, recordComponents []string
+	declaredFlags := classFlags
 	err = forEachAttribute(&reader, &pool, func(attrName string, attrBytes []byte) {
 		switch attrName {
 		case "SourceFile":
@@ -656,11 +671,14 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 					if innerErr != nil || outerErr != nil || nameErr != nil || flagsErr != nil {
 						break
 					}
+					innerName := pool.className(innerIndex)
+					if innerName == binaryName {
+						declaredFlags = innerFlags
+					}
 					// Include only named, non-private inner classes declared on or equal to this class.
 					if nameIndex == 0 || innerFlags&accPrivate != 0 {
 						continue
 					}
-					innerName := pool.className(innerIndex)
 					outerName := ""
 					if outerIndex != 0 {
 						outerName = pool.className(outerIndex)
@@ -758,6 +776,9 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 		ABIHash:        hex.EncodeToString(abiHasher.Sum(nil)[:16]),
 		AnnotationHash: hex.EncodeToString(annotationHasher.Sum(nil)[:16]),
 		Refs:           refs,
+		Constants:      constants,
+		Hierarchy:      fmt.Sprintf("%d:%s:%s", declaredFlags, superName, strings.Join(interfaces, ",")),
+		Supers:         append(interfaces, superName),
 	}, nil
 }
 
