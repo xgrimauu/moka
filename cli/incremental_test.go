@@ -432,9 +432,9 @@ const svcAPISources = `package com.inc.svc;
 public interface Codec { String describe(); }
 `
 
-// buildSvcProcessor writes the com.inc.svc API jar (Codec plus the given annotations) and a jar
-// with one processor, and returns the inputs a project needs to use them.
-func buildSvcProcessor(t *testing.T, jdk JDK, annotation, processorName, processorSource string) (BuildInputs, string) {
+// buildSvcProcessor writes the com.inc.svc API jar (Codec plus the given annotation with the given
+// retention policy) and a jar with one processor, and returns the inputs a project needs to use them.
+func buildSvcProcessor(t *testing.T, jdk JDK, annotation, retention, processorName, processorSource string) (BuildInputs, string) {
 	t.Helper()
 	dir := t.TempDir()
 	apiJar := filepath.Join(dir, "svc-api.jar")
@@ -442,7 +442,7 @@ func buildSvcProcessor(t *testing.T, jdk JDK, annotation, processorName, process
 		"com/inc/svc/Codec.java": svcAPISources,
 		"com/inc/svc/" + annotation + ".java": `package com.inc.svc;
 import java.lang.annotation.*;
-@Retention(RetentionPolicy.CLASS)
+@Retention(RetentionPolicy.` + retention + `)
 @Target(ElementType.TYPE)
 public @interface ` + annotation + ` { Class<?>[] value() default {}; }
 `,
@@ -556,7 +556,7 @@ func appendLine(t *testing.T, filePath, line string) {
 // annotation and registers it in META-INF/services. Edits elsewhere must keep the services file.
 func TestIncrementalKeepsProcessorServicesFile(t *testing.T) {
 	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
-	inputs, apiJar := buildSvcProcessor(t, jdk, "Register", "RegisterProcessor", `package com.inc.svc;
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Register", "CLASS", "RegisterProcessor", `package com.inc.svc;
 import java.io.*;
 import java.util.*;
 import javax.annotation.processing.*;
@@ -667,7 +667,7 @@ public class Main {
 // AutoService-style processors merge their services file with the one already in CLASS_OUTPUT.
 func TestIncrementalMergingProcessorSeesEarlierOutput(t *testing.T) {
 	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
-	inputs, apiJar := buildSvcProcessor(t, jdk, "Service", "ServiceProcessor", `package com.inc.svc;
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Service", "CLASS", "ServiceProcessor", `package com.inc.svc;
 import java.io.*;
 import java.util.*;
 import javax.annotation.processing.*;
@@ -756,7 +756,7 @@ public class CodecA implements com.inc.svc.Codec { public String describe() { re
 // types of clean sources, so the build falls back to a full compile.
 func TestIncrementalAggregatingProcessorFallsBack(t *testing.T) {
 	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
-	inputs, apiJar := buildSvcProcessor(t, jdk, "Registered", "RegistryProcessor", `package com.inc.svc;
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Registered", "CLASS", "RegistryProcessor", `package com.inc.svc;
 import java.io.*;
 import java.util.*;
 import javax.annotation.processing.*;
@@ -919,5 +919,208 @@ func TestIncrementalDuplicateClassAcrossFilesFails(t *testing.T) {
 	}
 	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil || !strings.Contains(err.Error(), "duplicate class") {
 		t.Fatalf("expected a duplicate class error, got %v", err)
+	}
+}
+
+// buildGenForProcessor builds a processor for the SOURCE-retention @GenFor(Type.class): it
+// generates <Type>Info, whose describe(Type) calls every record accessor of Type, and an
+// avaje-inject-style top-level <Type>$DI that delegates to it.
+func buildGenForProcessor(t *testing.T, jdk JDK) (BuildInputs, string) {
+	t.Helper()
+	return buildSvcProcessor(t, jdk, "GenFor", "SOURCE", "GenForProcessor", `package com.inc.svc;
+import java.io.*;
+import java.util.*;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.*;
+import javax.lang.model.type.*;
+
+@SupportedAnnotationTypes("com.inc.svc.GenFor")
+public final class GenForProcessor extends AbstractProcessor {
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latestSupported(); }
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        for (Element el : roundEnv.getElementsAnnotatedWith(GenFor.class)) {
+            List<? extends TypeMirror> types = List.of();
+            try { el.getAnnotation(GenFor.class).value(); } catch (MirroredTypesException e) { types = e.getTypeMirrors(); }
+            for (TypeMirror type : types) {
+                TypeElement target = (TypeElement) processingEnv.getTypeUtils().asElement(type);
+                String pkg = processingEnv.getElementUtils().getPackageOf(target).getQualifiedName().toString();
+                String name = target.getSimpleName() + "Info";
+                StringJoiner fields = new StringJoiner(" + \",\" + ");
+                for (RecordComponentElement component : target.getRecordComponents()) {
+                    fields.add("\"" + component.getSimpleName() + "=\" + value." + component.getSimpleName() + "()");
+                }
+                String di = target.getSimpleName() + "$DI";
+                try (Writer w = processingEnv.getFiler().createSourceFile(pkg + "." + name, el).openWriter();
+                     Writer d = processingEnv.getFiler().createSourceFile(pkg + "." + di, el).openWriter()) {
+                    w.write("package " + pkg + "; public final class " + name + " { public static String describe(" + target.getSimpleName() + " value) { return " + fields + "; } }\n");
+                    d.write("package " + pkg + "; public final class " + di + " { public static String describe(" + target.getSimpleName() + " value) { return " + name + ".describe(value); } }\n");
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        }
+        return true;
+    }
+}
+`)
+}
+
+// Like avaje's @Json.Import, a SOURCE-retention annotation on Imports makes the processor generate
+// a class from Point's shape, and no class file links Imports to Point. Changing Point's components
+// does not recompile Imports, so the generated class would go stale: the build must fall back.
+func TestIncrementalRebuildsStaleGeneratedClass(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildGenForProcessor(t, jdk)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(PointInfo.describe(new Point(1, 2))); }
+}
+`)
+	pointPath := writeJavaFile(t, projDir, "src/main/app/Point.java", "package app;\npublic record Point(int x, int y) {}\n")
+	writeJavaFile(t, projDir, "src/main/app/Imports.java", "package app;\n@com.inc.svc.GenFor(Point.class)\nfinal class Imports {}\n")
+	for _, className := range []string{"F1", "F2", "F3"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(pointPath, []byte("package app;\npublic record Point(int x, int y, int z) { public Point(int x, int y) { this(x, y, 3); } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs)
+	if err != nil {
+		t.Fatalf("compile after adding a component: %v", err)
+	}
+	if result.Incremental {
+		t.Fatalf("expected a full compile for a stale generated class, got incremental compile of %d/%d", result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, inputs)
+	if got := runJava(t, jdk, "-cp", result.ClassesDir+string(os.PathListSeparator)+apiJar, "app.Main"); got != "x=1,y=2,z=3" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// Generated classes that reference an ABI-changed type stay incremental when the processor
+// regenerated them, here because the annotation sits on the changed type itself. Point$DI is a
+// generated top-level class with $ in its name.
+func TestIncrementalKeepsRegeneratedClass(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildGenForProcessor(t, jdk)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { Point p = new Point(1, 2); System.out.println(Point$DI.describe(p) + " " + p.x()); }
+}
+`)
+	pointPath := writeJavaFile(t, projDir, "src/main/app/Point.java", "package app;\n@com.inc.svc.GenFor(Point.class)\npublic record Point(int x, int y) {}\n")
+	for _, className := range []string{"F1", "F2", "F3"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(pointPath, []byte("package app;\n@com.inc.svc.GenFor(Point.class)\npublic record Point(int x, int y) { public int sum() { return x + y; } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs)
+	if err != nil {
+		t.Fatalf("compile after adding a method: %v", err)
+	}
+	if !result.Incremental || result.CompiledFiles != 2 {
+		t.Fatalf("expected incremental compile of Point and Main, got incremental=%v compiled=%d/%d", result.Incremental, result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, inputs)
+	if got := runJava(t, jdk, "-cp", result.ClassesDir+string(os.PathListSeparator)+apiJar, "app.Main"); got != "x=1,y=2 1" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// SOURCE-retention annotations do not reach class files, so changing or removing one in a dirty
+// source must fall back: the processor would drop or change output that the stage still holds.
+func TestIncrementalSourceAnnotationChangeFallsBack(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildGenForProcessor(t, jdk)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) {
+        StringBuilder out = new StringBuilder();
+        for (String name : new String[] {"PointInfo", "OtherInfo"}) {
+            try { Class.forName("app." + name); out.append(name).append(' '); } catch (ClassNotFoundException e) { }
+        }
+        System.out.println(out.toString().trim() + ":" + Imports.tag());
+    }
+}
+`)
+	writeJavaFile(t, projDir, "src/main/app/Point.java", "package app;\npublic record Point(int x, int y) {}\n")
+	writeJavaFile(t, projDir, "src/main/app/Other.java", "package app;\npublic record Other(String name) {}\n")
+	importsPath := writeJavaFile(t, projDir, "src/main/app/Imports.java", "package app;\n@com.inc.svc.GenFor({Point.class, Other.class})\nfinal class Imports { static String tag() { return \"a\"; } }\n")
+	for _, className := range []string{"F1", "F2", "F3"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	steps := []struct {
+		name, imports, want string
+		incremental         bool
+	}{
+		{"body edit naming annotations in a string and a comment", "@com.inc.svc.GenFor({Point.class, Other.class})\nfinal class Imports { static String tag() { return \"@GenFor(Other.class)\"; } } // @Deprecated", "PointInfo OtherInfo:@GenFor(Other.class)", true},
+		{"argument change", "@com.inc.svc.GenFor(Point.class)\nfinal class Imports { static String tag() { return \"@GenFor(Other.class)\"; } } // @Deprecated", "PointInfo:@GenFor(Other.class)", false},
+		{"annotation removed", "final class Imports { static String tag() { return \"@GenFor(Other.class)\"; } } // @Deprecated", ":@GenFor(Other.class)", false},
+	}
+	for _, step := range steps {
+		if err := os.WriteFile(importsPath, []byte("package app;\n"+step.imports+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs)
+		if err != nil {
+			t.Fatalf("%s: compile: %v", step.name, err)
+		}
+		if result.Incremental != step.incremental || (step.incremental && result.CompiledFiles != 1) {
+			t.Fatalf("%s: want incremental=%v, got incremental=%v compiled=%d/%d", step.name, step.incremental, result.Incremental, result.CompiledFiles, result.FileCount)
+		}
+		assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, inputs)
+		if got := runJava(t, jdk, "-cp", result.ClassesDir+string(os.PathListSeparator)+apiJar, "app.Main"); got != step.want {
+			t.Fatalf("%s: unexpected output %q", step.name, got)
+		}
+	}
+}
+
+func TestHashJavaAnnotations(t *testing.T) {
+	same := [][2]string{
+		{"@A(x = 1) class C {}", "@A( x=1 )\nclass C { int y; }"},
+		{"@A(@B(1)) @C class D {}", "@A( @B( 1 ) )\n@C\nclass D {}"},
+		{"@a.b.A(1)", "@a . b. A(1)"},
+		{"@A(Long.MAX_VALUE)", "@A(Long . MAX_VALUE)"},
+		{"class C { String s = \"@B(\"; char c = '@'; char q = '\\''; /* @B */ // @B\nString t = \"\"\"\n @B(\"x)\")\n\"\"\"; }", "class C {}"},
+		{"public @interface A { int value(); }", "public interface A {}"},
+		{"@Override public void run() {}", "public void run() {}"},
+		{"void f() { @SuppressWarnings({\"unused\", \"@B(1)\"}) int x; @java.lang.Override @C int y; }", "void f() { int x; @C int y; }"},
+	}
+	for _, pair := range same {
+		if hashJavaAnnotations([]byte(pair[0])) != hashJavaAnnotations([]byte(pair[1])) {
+			t.Errorf("want the same annotation hash for %q and %q", pair[0], pair[1])
+		}
+	}
+	different := [][2]string{
+		{"@A(1)", "@A(2)"},
+		{"@A", "@B"},
+		{"@A @B", "@B @A"},
+		{"@A(x = \"a)\")", "@A(x = \"a\")"},
+		{"@A({Point.class, Other.class})", "@A(Point.class)"},
+		{"@A(x = 1) class C {}", "class C {}"},
+		{"// x\r@B(1) class C {}", "// x\rclass C {}"},
+	}
+	for _, pair := range different {
+		if hashJavaAnnotations([]byte(pair[0])) == hashJavaAnnotations([]byte(pair[1])) {
+			t.Errorf("want different annotation hashes for %q and %q", pair[0], pair[1])
+		}
 	}
 }

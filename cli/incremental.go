@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const incrementalFormatVersion = 2
+const incrementalFormatVersion = 3
 
 type IncClassInfo struct {
 	BinaryName     string   `json:"binary_name"`
@@ -37,6 +37,8 @@ type IncState struct {
 	Classes    map[string]IncClassInfo `json:"classes"`
 	// ExtraOutputs lists the output files that are not in Classes: resources and module-info.class.
 	ExtraOutputs []string `json:"extra_outputs,omitempty"`
+	// AnnotationHashes holds hashJavaAnnotations per source; only builds with processors fill it.
+	AnnotationHashes map[string]string `json:"annotation_hashes,omitempty"`
 }
 
 func computeIncrementalScopeKey(jdk JDK, label string, sources []sourceFile, opts CompileOptions, tokens []string) string {
@@ -116,6 +118,162 @@ func hashSourceFiles(sources []sourceFile) map[string]string {
 	return hashes
 }
 
+// ignoredAnnotations are the java.lang SOURCE-retention annotations no processor acts on; editing
+// them must not force a full build.
+var ignoredAnnotations = map[string]bool{
+	"Override": true, "java.lang.Override": true,
+	"SuppressWarnings": true, "java.lang.SuppressWarnings": true,
+}
+
+// hashJavaAnnotations hashes every annotation usage in Java source, in order: the qualified name and
+// the balanced-paren argument text. Comments, string and char literals, text blocks, @interface
+// declarations and ignoredAnnotations are skipped, and whitespace counts only where it separates two
+// identifier characters.
+func hashJavaAnnotations(source []byte) string {
+	hasher := sha256.New()
+	length := len(source)
+	for pos := 0; pos < length; {
+		if end := javaCommentEnd(source, pos); end > pos {
+			pos = end
+			continue
+		}
+		if char := source[pos]; char == '"' || char == '\'' {
+			pos = javaLiteralEnd(source, pos)
+			continue
+		} else if char != '@' {
+			pos++
+			continue
+		}
+		var name []byte
+		pos++
+		for {
+			start := skipJavaTrivia(source, pos)
+			end := start
+			for end < length && isJavaIdentByte(source[end]) {
+				end++
+			}
+			if end == start {
+				break
+			}
+			name = append(name, source[start:end]...)
+			pos = end
+			if next := skipJavaTrivia(source, end); next < length && source[next] == '.' {
+				name = append(name, '.')
+				pos = next + 1
+				continue
+			}
+			break
+		}
+		if len(name) == 0 || string(name) == "interface" {
+			continue
+		}
+		// An ignored annotation's arguments are still consumed, so nothing in them is hashed.
+		var sink io.Writer = hasher
+		if ignoredAnnotations[string(name)] {
+			sink = io.Discard
+		}
+		sink.Write(name)
+		if next := skipJavaTrivia(source, pos); next < length && source[next] == '(' {
+			depth, spaced := 0, false
+			var last byte
+			for pos = next; pos < length; {
+				if end := javaCommentEnd(source, pos); end > pos {
+					pos, spaced = end, true
+					continue
+				}
+				char := source[pos]
+				if isJavaSpace(char) {
+					pos, spaced = pos+1, true
+					continue
+				}
+				if spaced && isJavaIdentByte(last) && isJavaIdentByte(char) {
+					sink.Write([]byte{' '})
+				}
+				spaced = false
+				end := pos + 1
+				if char == '"' || char == '\'' {
+					end = javaLiteralEnd(source, pos)
+				}
+				sink.Write(source[pos:end])
+				last, pos = source[end-1], end
+				if char == '(' {
+					depth++
+				} else if char == ')' {
+					if depth--; depth == 0 {
+						break
+					}
+				}
+			}
+		}
+		sink.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(hasher.Sum(nil)[:16])
+}
+
+// skipJavaTrivia returns the index of the first byte at or after pos that is not whitespace or comment.
+func skipJavaTrivia(source []byte, pos int) int {
+	for pos < len(source) {
+		if end := javaCommentEnd(source, pos); end > pos {
+			pos = end
+		} else if isJavaSpace(source[pos]) {
+			pos++
+		} else {
+			break
+		}
+	}
+	return pos
+}
+
+// javaCommentEnd returns the index after the comment starting at pos, or pos if none starts there.
+func javaCommentEnd(source []byte, pos int) int {
+	if pos+1 >= len(source) || source[pos] != '/' {
+		return pos
+	}
+	switch source[pos+1] {
+	case '/':
+		end := bytes.IndexAny(source[pos:], "\r\n")
+		if end < 0 {
+			return len(source)
+		}
+		return pos + end
+	case '*':
+		end := bytes.Index(source[pos+2:], []byte("*/"))
+		if end < 0 {
+			return len(source)
+		}
+		return pos + 2 + end + 2
+	}
+	return pos
+}
+
+// javaLiteralEnd returns the index after the string literal, char literal or text block at pos.
+func javaLiteralEnd(source []byte, pos int) int {
+	quote, closing := source[pos], source[pos:pos+1]
+	if bytes.HasPrefix(source[pos:], []byte(`"""`)) {
+		closing = source[pos : pos+3]
+	}
+	for end := pos + len(closing); end < len(source); end++ {
+		switch {
+		case source[end] == '\\':
+			end++
+		case len(closing) == 1 && (source[end] == '\n' || source[end] == '\r'):
+			return end
+		case source[end] == quote && bytes.HasPrefix(source[end:], closing):
+			return end + len(closing)
+		}
+	}
+	return len(source)
+}
+
+func isJavaSpace(char byte) bool {
+	return char == ' ' || char == '\t' || char == '\r' || char == '\n' || char == '\f'
+}
+
+// isJavaIdentByte accepts ASCII identifier characters and every byte of a non-ASCII UTF-8 character.
+func isJavaIdentByte(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '_' || char == '$' || char >= 0x80
+}
+
 func buildSourceOwnerLookup(sources []sourceFile) (pkgBaseToRel map[string]string, relToPkg map[string]string) {
 	pkgBaseToRel = make(map[string]string, len(sources))
 	relToPkg = make(map[string]string, len(sources))
@@ -154,57 +312,18 @@ func resolveClassOwner(relClassPath, sourceFile string, pkgBaseToRel map[string]
 
 // extractJavaPackage reads the package declaration from Java source, skipping comments and whitespace.
 func extractJavaPackage(source []byte) string {
-	pos, length := 0, len(source)
-	skipWSAndComments := func() {
-		for pos < length {
-			char := source[pos]
-			if char == ' ' || char == '\t' || char == '\r' || char == '\n' || char == '\f' {
-				pos++
-				continue
-			}
-			if char == '/' && pos+1 < length && source[pos+1] == '/' {
-				pos += 2
-				for pos < length && source[pos] != '\n' {
-					pos++
-				}
-				continue
-			}
-			if char == '/' && pos+1 < length && source[pos+1] == '*' {
-				pos += 2
-				for pos+1 < length && !(source[pos] == '*' && source[pos+1] == '/') {
-					pos++
-				}
-				if pos+1 < length {
-					pos += 2
-				}
-				continue
-			}
-			break
-		}
-	}
+	pos := 0
 	// Strip optional UTF-8 BOM.
-	if length >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF {
+	if bytes.HasPrefix(source, []byte{0xEF, 0xBB, 0xBF}) {
 		pos = 3
 	}
-	skipWSAndComments()
-	if pos+7 >= length || string(source[pos:pos+7]) != "package" {
+	pos = skipJavaTrivia(source, pos)
+	if pos+7 >= len(source) || string(source[pos:pos+7]) != "package" || isJavaIdentByte(source[pos+7]) {
 		return ""
 	}
-	if pos+7 < length {
-		nextChar := source[pos+7]
-		if (nextChar >= 'a' && nextChar <= 'z') || (nextChar >= 'A' && nextChar <= 'Z') || (nextChar >= '0' && nextChar <= '9') || nextChar == '_' || nextChar == '$' {
-			return ""
-		}
-	}
-	pos += 7
 	var builder strings.Builder
-	for pos < length {
-		skipWSAndComments()
-		if pos >= length || source[pos] == ';' {
-			break
-		}
+	for pos = skipJavaTrivia(source, pos+7); pos < len(source) && source[pos] != ';'; pos = skipJavaTrivia(source, pos+1) {
 		builder.WriteByte(source[pos])
-		pos++
 	}
 	return builder.String()
 }
@@ -265,7 +384,7 @@ func filterInternalRefs(refs []string, projectClasses map[string]bool) []string 
 	return internal
 }
 
-func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncState, error) {
+func buildFullIncState(buildKey, classesDir string, sources []sourceFile, hasProcessors bool) (*IncState, error) {
 	pkgBaseToRel, _ := buildSourceOwnerLookup(sources)
 	classes, extraOutputs, err := scanIncClasses(classesDir, pkgBaseToRel)
 	if err != nil {
@@ -279,12 +398,20 @@ func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncS
 		info.Refs = filterInternalRefs(info.Refs, projectClasses)
 		classes[relClassPath] = info
 	}
+	var annotationHashes map[string]string
+	if hasProcessors {
+		annotationHashes = make(map[string]string, len(sources))
+		for _, source := range sources {
+			annotationHashes[source.RelPath] = hashJavaAnnotations(source.Bytes)
+		}
+	}
 	return &IncState{
-		Version:      incrementalFormatVersion,
-		BuildKey:     buildKey,
-		FileHashes:   hashSourceFiles(sources),
-		Classes:      classes,
-		ExtraOutputs: extraOutputs,
+		Version:          incrementalFormatVersion,
+		BuildKey:         buildKey,
+		FileHashes:       hashSourceFiles(sources),
+		Classes:          classes,
+		ExtraOutputs:     extraOutputs,
+		AnnotationHashes: annotationHashes,
 	}, nil
 }
 
@@ -350,6 +477,18 @@ func tryIncrementalCompile(
 
 	pkgBaseToRel, relToPkg := buildSourceOwnerLookup(sources)
 	hasProcessors := len(inputs.ProcessorPath) > 0
+
+	// SOURCE-retention annotations leave no trace in class files, so compare the annotation usage in
+	// the text: adding, removing or changing one can add, drop or change processor output. Added
+	// sources need no hash: one that declares a class falls back below, and a missing hash on a
+	// later edit falls back too.
+	if hasProcessors {
+		for _, relPath := range modified {
+			if hashJavaAnnotations(sourceByRel[relPath].Bytes) != prevState.AnnotationHashes[relPath] {
+				return CompileResult{}, false, nil
+			}
+		}
+	}
 
 	// Build indexes from previous state.
 	classToSource := make(map[string]string, len(prevState.Classes))
@@ -468,8 +607,10 @@ func tryIncrementalCompile(
 	}
 
 	var compiledClasses map[string]IncClassInfo
-	var finalDiagnostics string
+	var finalDiagnostics, generatedDir string
 	usedWorker := false
+	// Binary names of dirty sources' classes whose ABI differs from the previous build.
+	abiChangedClasses := make(map[string]bool)
 
 	for round := 0; ; round++ {
 		dirtyRelPaths := slices.Sorted(maps.Keys(dirtySet))
@@ -478,7 +619,6 @@ func tryIncrementalCompile(
 			dirtyPaths[i] = sourceByRel[relPath].AbsPath
 		}
 
-		var generatedDir string
 		if hasProcessors {
 			generatedDir = filepath.Join(workDir, fmt.Sprintf("gen-%d", round))
 			if err := os.MkdirAll(generatedDir, 0o755); err != nil {
@@ -549,7 +689,7 @@ func tryIncrementalCompile(
 				}
 				if prevClassInfo.ABIHash != newClassInfo.ABIHash {
 					abiChangedSources[relPath] = true
-					break
+					abiChangedClasses[binaryName] = true
 				}
 			}
 		}
@@ -571,6 +711,10 @@ func tryIncrementalCompile(
 			}
 			classpathEntries[1] = stagingClassesDir
 		}
+	}
+
+	if hasProcessors && len(abiChangedClasses) > 0 && staleGeneratedClass(prevState.Classes, abiChangedClasses, generatedDir) {
+		return CompileResult{}, false, nil
 	}
 
 	if stagingDir == "" {
@@ -630,13 +774,14 @@ func tryIncrementalCompile(
 		updatedClasses[relPath] = classInfo
 	}
 
-	// A new extra output falls back, so the previous list still holds.
+	// A new extra output falls back, so the previous list still holds; so does a changed annotation hash.
 	_ = saveIncState(cacheDir, scopeKey, &IncState{
-		Version:      incrementalFormatVersion,
-		BuildKey:     buildKey,
-		FileHashes:   fileHashes,
-		Classes:      updatedClasses,
-		ExtraOutputs: prevState.ExtraOutputs,
+		Version:          incrementalFormatVersion,
+		BuildKey:         buildKey,
+		FileHashes:       fileHashes,
+		Classes:          updatedClasses,
+		ExtraOutputs:     prevState.ExtraOutputs,
+		AnnotationHashes: prevState.AnnotationHashes,
 	})
 
 	return CompileResult{
@@ -725,6 +870,32 @@ func inspectRoundOutput(outputDir, prevClassesDir string, prevClasses map[string
 		return nil
 	})
 	return compiled, consistent, err
+}
+
+// staleGeneratedClass reports whether an earlier generated class that was not regenerated in the
+// final round references a class whose ABI changed: its originating source was not recompiled, so
+// the processor never saw the changed type. A class counts as regenerated when its top-level source
+// is in the final round's -s dir: the class's own name, else the name with $-segments stripped from
+// the right (a nested class), since generated top-level names such as Foo$DI contain $ too. Classes
+// generated as bytecode or as secondary top-level classes never match, which errs toward a full build.
+func staleGeneratedClass(prevClasses map[string]IncClassInfo, abiChangedClasses map[string]bool, generatedDir string) bool {
+	for relPath, classInfo := range prevClasses {
+		if classInfo.OwnerSource != "" || !slices.ContainsFunc(classInfo.Refs, func(ref string) bool { return abiChangedClasses[ref] }) {
+			continue
+		}
+		name := strings.TrimSuffix(relPath, ".class")
+		for {
+			if _, err := os.Stat(filepath.Join(generatedDir, filepath.FromSlash(name)+".java")); err == nil {
+				break
+			}
+			cut := strings.LastIndexByte(name, '$')
+			if cut <= strings.LastIndexByte(name, '/') {
+				return true
+			}
+			name = name[:cut]
+		}
+	}
+	return false
 }
 
 // sameFileBytes reports whether outputPath has the bytes of prevPath; false when prevPath does not exist.
