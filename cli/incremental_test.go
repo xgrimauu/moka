@@ -1,7 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -421,5 +425,499 @@ public class Main {
 	}
 	if fallbackResult.Incremental {
 		t.Fatalf("expected full compile fallback after annotation change with active processor, got incremental=%v", fallbackResult.Incremental)
+	}
+}
+
+const svcAPISources = `package com.inc.svc;
+public interface Codec { String describe(); }
+`
+
+// buildSvcProcessor writes the com.inc.svc API jar (Codec plus the given annotations) and a jar
+// with one processor, and returns the inputs a project needs to use them.
+func buildSvcProcessor(t *testing.T, jdk JDK, annotation, processorName, processorSource string) (BuildInputs, string) {
+	t.Helper()
+	dir := t.TempDir()
+	apiJar := filepath.Join(dir, "svc-api.jar")
+	apiBytes := buildTestJar(t, jdk, map[string]string{
+		"com/inc/svc/Codec.java": svcAPISources,
+		"com/inc/svc/" + annotation + ".java": `package com.inc.svc;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.CLASS)
+@Target(ElementType.TYPE)
+public @interface ` + annotation + ` { Class<?>[] value() default {}; }
+`,
+	}, nil)
+	if err := os.WriteFile(apiJar, apiBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	processorJar := filepath.Join(dir, "svc-proc.jar")
+	processorBytes := buildTestJar(t, jdk, map[string]string{
+		"com/inc/svc/" + processorName + ".java": processorSource,
+	}, map[string]string{
+		"META-INF/services/javax.annotation.processing.Processor": "com.inc.svc." + processorName + "\n",
+	}, apiJar)
+	if err := os.WriteFile(processorJar, processorBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return BuildInputs{
+		Classpath:       []string{apiJar},
+		ClasspathTokens: []string{"jar:svc-api"},
+		ProcessorPath:   []string{processorJar, apiJar},
+		ProcessorTokens: []string{"proc:" + processorName},
+	}, apiJar
+}
+
+// assertSameAsFullBuild compiles projDir from scratch in refCacheDir and requires classesDir to hold
+// the same files with the same bytes.
+func assertSameAsFullBuild(t *testing.T, jdk JDK, refCacheDir, projDir, classesDir string, inputs BuildInputs) {
+	t.Helper()
+	full, err := compileTargetWithInputs(jdk, refCacheDir, projDir, CompileOptions{NoCache: true}, inputs)
+	if err != nil {
+		t.Fatalf("reference full build: %v", err)
+	}
+	assertSameFiles(t, full.ClassesDir, classesDir)
+}
+
+// assertSameFiles requires gotDir to hold the files of wantDir with the same bytes, and no others.
+func assertSameFiles(t *testing.T, wantDir, gotDir string) {
+	t.Helper()
+	want, got := readTreeFiles(t, wantDir), readTreeFiles(t, gotDir)
+	for relPath, wantBytes := range want {
+		gotBytes, ok := got[relPath]
+		if !ok {
+			t.Errorf("incremental output lacks %s", relPath)
+		} else if string(gotBytes) != string(wantBytes) {
+			t.Errorf("incremental output differs from full build in %s", relPath)
+		}
+	}
+	for relPath := range got {
+		if _, ok := want[relPath]; !ok {
+			t.Errorf("incremental output has extra file %s", relPath)
+		}
+	}
+}
+
+func readTreeFiles(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	err := filepath.WalkDir(dir, func(filePath string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
+		}
+		relPath, err := filepath.Rel(dir, filePath)
+		files[filepath.ToSlash(relPath)] = data
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func runJava(t *testing.T, jdk JDK, args ...string) string {
+	t.Helper()
+	out, err := exec.Command(jdk.Java, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("java %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func newIncrementalCaches(t *testing.T) (JDK, string, string) {
+	t.Helper()
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir, refCacheDir := t.TempDir(), t.TempDir()
+	t.Cleanup(func() {
+		_, _ = stopDaemon(jdk, cacheDir)
+		_, _ = stopDaemon(jdk, refCacheDir)
+	})
+	return jdk, cacheDir, refCacheDir
+}
+
+func appendLine(t *testing.T, filePath, line string) {
+	t.Helper()
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, append(data, line+"\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Issue #10: like avaje's @Json.Import, a processor generates a class for a type named in an
+// annotation and registers it in META-INF/services. Edits elsewhere must keep the services file.
+func TestIncrementalKeepsProcessorServicesFile(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Register", "RegisterProcessor", `package com.inc.svc;
+import java.io.*;
+import java.util.*;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.*;
+import javax.lang.model.type.*;
+import javax.tools.*;
+
+@SupportedAnnotationTypes("com.inc.svc.Register")
+public final class RegisterProcessor extends AbstractProcessor {
+    private final List<String> generated = new ArrayList<>();
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latestSupported(); }
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        try {
+            for (Element el : roundEnv.getElementsAnnotatedWith(Register.class)) {
+                List<? extends TypeMirror> types = List.of();
+                try { el.getAnnotation(Register.class).value(); } catch (MirroredTypesException e) { types = e.getTypeMirrors(); }
+                for (TypeMirror type : types) {
+                    TypeElement target = (TypeElement) processingEnv.getTypeUtils().asElement(type);
+                    String pkg = processingEnv.getElementUtils().getPackageOf(target).getQualifiedName().toString();
+                    String name = target.getSimpleName() + "Codec";
+                    try (Writer w = processingEnv.getFiler().createSourceFile(pkg + "." + name, el).openWriter()) {
+                        w.write("package " + pkg + "; public final class " + name + " implements com.inc.svc.Codec { public String describe() { return \"codec for " + target.getSimpleName() + "\"; } }\n");
+                    }
+                    generated.add(pkg + "." + name);
+                }
+            }
+            if (roundEnv.processingOver() && !generated.isEmpty()) {
+                FileObject services = processingEnv.getFiler().createResource(StandardLocation.CLASS_OUTPUT, "", "META-INF/services/com.inc.svc.Codec");
+                try (Writer w = services.openWriter()) {
+                    for (String name : generated) w.write(name + "\n");
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return true;
+    }
+}
+`)
+
+	projDir := t.TempDir()
+	mainPath := writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+import com.inc.svc.Codec;
+import java.util.ServiceLoader;
+public class Main {
+    public static void main(String[] args) {
+        for (Codec codec : ServiceLoader.load(Codec.class)) System.out.println(codec.describe() + " " + new Point(1, 2));
+    }
+}
+`)
+	pointPath := writeJavaFile(t, projDir, "src/main/app/Point.java", "package app;\npublic record Point(int x, int y) {}\n")
+	writeJavaFile(t, projDir, "src/main/app/Imports.java", "package app;\n@com.inc.svc.Register(Point.class)\nfinal class Imports {}\n")
+	for _, className := range []string{"A", "B"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+
+	// Serve both jars from a local Maven repository so `moka build` and `moka run` resolve them.
+	apiBytes, err := os.ReadFile(apiJar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	processorBytes, err := os.ReadFile(inputs.ProcessorPath[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := map[string][]byte{
+		"/com/inc/svc-api/1.0.0/svc-api-1.0.0.pom":   []byte(`<project><groupId>com.inc</groupId><artifactId>svc-api</artifactId><version>1.0.0</version></project>`),
+		"/com/inc/svc-api/1.0.0/svc-api-1.0.0.jar":   apiBytes,
+		"/com/inc/svc-proc/1.0.0/svc-proc-1.0.0.pom": []byte(`<project><groupId>com.inc</groupId><artifactId>svc-proc</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.inc</groupId><artifactId>svc-api</artifactId><version>1.0.0</version></dependency></dependencies></project>`),
+		"/com/inc/svc-proc/1.0.0/svc-proc-1.0.0.jar": processorBytes,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		data, ok := repo[request.URL.Path]
+		if !ok {
+			http.NotFound(writer, request)
+			return
+		}
+		_, _ = writer.Write(data)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
+	writeJavaFile(t, projDir, "moka.toml", "org = \"com.example\"\nname = \"svc\"\njava = 25\nmain = \"app.Main\"\n\n[maven]\n\"com.inc:svc-api\" = \"1.0.0\"\n\n[processors]\n\"com.inc:svc-proc\" = \"1.0.0\"\n")
+
+	if code, _, stderr := execCLI(t, cacheDir, "", "build", "-o", filepath.Join(t.TempDir(), "out"), projDir); code != 0 {
+		t.Fatalf("initial build: %s", stderr)
+	}
+	for _, edited := range []string{mainPath, pointPath} {
+		name := filepath.Base(edited)
+		appendLine(t, edited, "// touch")
+		incOut, fullOut := filepath.Join(t.TempDir(), "inc"), filepath.Join(t.TempDir(), "full")
+		code, _, stderr := execCLI(t, cacheDir, "", "build", "--timing", "-o", incOut, projDir)
+		if code != 0 || !strings.Contains(stderr, "-inc, 1/5 files") {
+			t.Fatalf("after editing %s: expected incremental build of 1/5 files, got code=%d err=%q", name, code, stderr)
+		}
+		if code, _, stderr := execCLI(t, refCacheDir, "", "build", "--no-cache", "-o", fullOut, projDir); code != 0 {
+			t.Fatalf("reference full build: %s", stderr)
+		}
+		assertSameFiles(t, fullOut, incOut)
+		code, stdout, stderr := execCLI(t, cacheDir, "", "run", projDir)
+		if code != 0 || strings.TrimSpace(stdout) != "codec for Point Point[x=1, y=2]" {
+			t.Fatalf("after editing %s: run code=%d out=%q err=%q", name, code, stdout, stderr)
+		}
+	}
+}
+
+// AutoService-style processors merge their services file with the one already in CLASS_OUTPUT.
+func TestIncrementalMergingProcessorSeesEarlierOutput(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Service", "ServiceProcessor", `package com.inc.svc;
+import java.io.*;
+import java.util.*;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.*;
+import javax.tools.*;
+
+@SupportedAnnotationTypes("com.inc.svc.Service")
+public final class ServiceProcessor extends AbstractProcessor {
+    private static final String PATH = "META-INF/services/com.inc.svc.Codec";
+    private final Set<String> seen = new TreeSet<>();
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latestSupported(); }
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        for (Element el : roundEnv.getElementsAnnotatedWith(Service.class)) seen.add(((TypeElement) el).getQualifiedName().toString());
+        if (!roundEnv.processingOver() || seen.isEmpty()) return true;
+        Set<String> all = new TreeSet<>();
+        try (BufferedReader reader = new BufferedReader(processingEnv.getFiler().getResource(StandardLocation.CLASS_OUTPUT, "", PATH).openReader(true))) {
+            reader.lines().filter(line -> !line.isBlank()).forEach(all::add);
+        } catch (IOException e) {
+            // No earlier services file.
+        }
+        if (!all.addAll(seen)) return true;
+        try (Writer w = processingEnv.getFiler().createResource(StandardLocation.CLASS_OUTPUT, "", PATH).openWriter()) {
+            for (String name : all) w.write(name + "\n");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return true;
+    }
+}
+`)
+
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+import com.inc.svc.Codec;
+import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        List<String> names = new ArrayList<>();
+        for (Codec codec : ServiceLoader.load(Codec.class)) names.add(codec.describe());
+        Collections.sort(names);
+        System.out.println(String.join(",", names));
+    }
+}
+`)
+	codecAPath := writeJavaFile(t, projDir, "src/main/app/CodecA.java", `package app;
+@com.inc.svc.Service
+public class CodecA implements com.inc.svc.Codec { public String describe() { return "A1"; } }
+`)
+	writeJavaFile(t, projDir, "src/main/app/CodecB.java", `package app;
+@com.inc.svc.Service
+public class CodecB implements com.inc.svc.Codec { public String describe() { return "B1"; } }
+`)
+	for _, className := range []string{"F1", "F2"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(codecAPath, []byte(`package app;
+@com.inc.svc.Service
+public class CodecA implements com.inc.svc.Codec { public String describe() { return "A2"; } }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs)
+	if err != nil {
+		t.Fatalf("compile after body edit: %v", err)
+	}
+	if !result.Incremental || result.CompiledFiles != 1 {
+		t.Fatalf("expected incremental compile of 1 file, got incremental=%v compiled=%d/%d", result.Incremental, result.CompiledFiles, result.FileCount)
+	}
+	services, err := os.ReadFile(filepath.Join(result.ClassesDir, "META-INF/services/com.inc.svc.Codec"))
+	if err != nil || string(services) != "app.CodecA\napp.CodecB\n" {
+		t.Fatalf("services file should list both codecs: %q, %v", services, err)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, inputs)
+	if got := runJava(t, jdk, "-cp", result.ClassesDir+string(os.PathListSeparator)+apiJar, "app.Main"); got != "A2,B1" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// A processor that rebuilds an aggregate from the types it sees in one compilation would drop the
+// types of clean sources, so the build falls back to a full compile.
+func TestIncrementalAggregatingProcessorFallsBack(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	inputs, apiJar := buildSvcProcessor(t, jdk, "Registered", "RegistryProcessor", `package com.inc.svc;
+import java.io.*;
+import java.util.*;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.*;
+
+@SupportedAnnotationTypes("com.inc.svc.Registered")
+public final class RegistryProcessor extends AbstractProcessor {
+    private boolean written;
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latestSupported(); }
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        List<String> names = new ArrayList<>();
+        for (Element el : roundEnv.getElementsAnnotatedWith(Registered.class)) names.add(el.getSimpleName().toString());
+        if (written || names.isEmpty()) return true;
+        Collections.sort(names);
+        try (Writer w = processingEnv.getFiler().createSourceFile("app.Registry").openWriter()) {
+            w.write("package app; public final class Registry { public static String names() { return \"" + String.join(",", names) + "\"; } }\n");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        written = true;
+        return true;
+    }
+}
+`)
+
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(Registry.names() + ":" + new Alpha().v()); }
+}
+`)
+	alphaPath := writeJavaFile(t, projDir, "src/main/app/Alpha.java", "package app;\n@com.inc.svc.Registered\npublic class Alpha { public int v() { return 1; } }\n")
+	writeJavaFile(t, projDir, "src/main/app/Beta.java", "package app;\n@com.inc.svc.Registered\npublic class Beta {}\n")
+	for _, className := range []string{"F1", "F2"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(alphaPath, []byte("package app;\n@com.inc.svc.Registered\npublic class Alpha { public int v() { return 2; } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, inputs)
+	if err != nil {
+		t.Fatalf("compile after body edit: %v", err)
+	}
+	if result.Incremental {
+		t.Fatalf("expected a full compile when the processor rewrites its aggregate, got incremental compile of %d/%d", result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, inputs)
+	if got := runJava(t, jdk, "-cp", result.ClassesDir+string(os.PathListSeparator)+apiJar, "app.Main"); got != "Alpha,Beta:2" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// The edited source uses clean classes of its own module, from its package and from another one.
+func TestIncrementalKeepsModuleInfo(t *testing.T) {
+	jdk, cacheDir, refCacheDir := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/module-info.java", "module app { exports app; }\n")
+	mainSource := `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(Main.class.getModule().getName() + " " + Helper.v() + " " + app.util.U.w() + "%s"); }
+}
+`
+	mainPath := writeJavaFile(t, projDir, "src/main/app/Main.java", fmt.Sprintf(mainSource, ""))
+	writeJavaFile(t, projDir, "src/main/app/Helper.java", "package app;\npublic class Helper { public static String v() { return \"one\"; } }\n")
+	writeJavaFile(t, projDir, "src/main/app/util/U.java", "package app.util;\npublic class U { public static String w() { return \"u\"; } }\n")
+	writeJavaFile(t, projDir, "src/main/app/Other.java", "package app;\npublic class Other {}\n")
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(mainPath, []byte(fmt.Sprintf(mainSource, "!")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{})
+	if err != nil {
+		t.Fatalf("compile after body edit: %v", err)
+	}
+	if !result.Incremental || result.CompiledFiles != 1 {
+		t.Fatalf("expected incremental compile of 1 file, got incremental=%v compiled=%d/%d", result.Incremental, result.CompiledFiles, result.FileCount)
+	}
+	assertSameAsFullBuild(t, jdk, refCacheDir, projDir, result.ClassesDir, BuildInputs{})
+	if got := runJava(t, jdk, "-p", result.ClassesDir, "-m", "app/app.Main"); got != "app one u!" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}
+
+// Removing a nested class must recompile its users so the build reports the error a full build would.
+func TestIncrementalRemovedClassRecompilesUsers(t *testing.T) {
+	jdk, cacheDir, _ := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println(Outer.Inner.v()); }
+}
+`)
+	outerPath := writeJavaFile(t, projDir, "src/main/app/Outer.java", "package app;\npublic class Outer { public static class Inner { public static String v() { return \"in\"; } } }\n")
+	for _, className := range []string{"F1", "F2", "F3"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(outerPath, []byte("package app;\npublic class Outer {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil || !strings.Contains(err.Error(), "Main.java") {
+		t.Fatalf("expected a compile error in Main.java after removing Outer.Inner, got %v", err)
+	}
+}
+
+// The previous output still holds a removed class, so a source that keeps using it must not compile
+// against that stale copy, even when no other source depends on it.
+func TestIncrementalRemovedClassStillUsedByItsSource(t *testing.T) {
+	jdk, cacheDir, _ := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", `package app;
+public class Main {
+    public static void main(String[] args) { System.out.println("main"); }
+}
+`)
+	ownerPath := writeJavaFile(t, projDir, "src/main/app/Owner.java", "package app;\npublic class Owner { public static String v() { return Helper.v(); } }\nclass Helper { static String v() { return \"h\"; } }\n")
+	for _, className := range []string{"F1", "F2", "F3"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(ownerPath, []byte("package app;\npublic class Owner { public static String v() { return Helper.v(); } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil || !strings.Contains(err.Error(), "Helper") {
+		t.Fatalf("expected a compile error for the removed Helper class, got %v", err)
+	}
+}
+
+// A dirty source that declares a class a clean source already declares must report the duplicate.
+func TestIncrementalDuplicateClassAcrossFilesFails(t *testing.T) {
+	jdk, cacheDir, _ := newIncrementalCaches(t)
+	projDir := t.TempDir()
+	writeJavaFile(t, projDir, "src/main/app/Main.java", "package app;\npublic class Main { public static void main(String[] args) { System.out.println(Shared.v()); } }\n")
+	writeJavaFile(t, projDir, "src/main/app/First.java", "package app;\npublic class First {}\nclass Shared { static String v() { return \"first\"; } }\n")
+	secondPath := writeJavaFile(t, projDir, "src/main/app/Second.java", "package app;\npublic class Second {}\n")
+	for _, className := range []string{"F1", "F2"} {
+		writeJavaFile(t, projDir, "src/main/app/"+className+".java", "package app; class "+className+" {}")
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err != nil {
+		t.Fatalf("initial compile: %v", err)
+	}
+
+	if err := os.WriteFile(secondPath, []byte("package app;\npublic class Second {}\nclass Shared { static String v() { return \"second\"; } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compileTargetWithInputs(jdk, cacheDir, projDir, CompileOptions{}, BuildInputs{}); err == nil || !strings.Contains(err.Error(), "duplicate class") {
+		t.Fatalf("expected a duplicate class error, got %v", err)
 	}
 }
