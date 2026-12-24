@@ -1179,8 +1179,12 @@ func runCopyJobsParallel(jobs []copyJob) error {
 	return firstErr
 }
 
-// copyTree copies every file under srcDir into dstDir, which must not exist yet.
+// copyTree copies every file under srcDir into dstDir, which must not exist yet. It clones the
+// tree when the platform and file system allow it and copies file by file otherwise.
 func copyTree(srcDir, dstDir string) error {
+	if cloneTree(srcDir, dstDir) == nil {
+		return nil
+	}
 	return copyClassesDir(srcDir, dstDir)
 }
 
