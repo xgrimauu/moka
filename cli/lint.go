@@ -106,8 +106,8 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	}
 
 	effectiveRelease := options.Release
-	if effectiveRelease == "" && manifest != nil && manifest.Java > 0 {
-		effectiveRelease = strconv.Itoa(manifest.Java)
+	if effectiveRelease == "" {
+		effectiveRelease = manifest.javacRelease()
 	}
 	if options.EnablePreview && effectiveRelease == "" && jdk.MajorVersion > 0 {
 		effectiveRelease = strconv.Itoa(jdk.MajorVersion)

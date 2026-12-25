@@ -494,6 +494,50 @@ func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 	}
 }
 
+func TestManifestJavacRelease(t *testing.T) {
+	for _, tt := range []struct {
+		manifest *Manifest
+		want     string
+	}{
+		{nil, ""},
+		{&Manifest{Java: 25}, ""},
+		{&Manifest{Java: 21}, "21"},
+		{&Manifest{Java: 25, Processors: map[string]string{"proc": "./proc.jar"}}, "25"},
+	} {
+		if got := tt.manifest.javacRelease(); got != tt.want {
+			t.Errorf("%+v: --release %q, want %q", tt.manifest, got, tt.want)
+		}
+	}
+}
+
+func TestCLIProjectReleaseAndSourceDependency(t *testing.T) {
+	cache := t.TempDir()
+	t.Chdir(t.TempDir())
+	writeJavaFile(t, "lib", "moka.toml", "name = \"lib\"\njava = 17\n")
+	writeJavaFile(t, "lib", "src/main/Lib.java", `public class Lib {
+    public static String first() { return java.util.List.of("ok").getFirst(); }
+}`)
+	writeJavaFile(t, "app", "moka.toml", "name = \"app\"\njava = 25\n[dependencies]\nlib = \"../lib\"\n")
+	writeJavaFile(t, "app", "src/main/Main.java", `public class Main {
+    public static void main(String[] args) { System.out.println(Lib.first()); }
+}`)
+	if code, _, stderr := execCLI(t, cache, "", "build", "-o", "classes", "app"); code != 0 {
+		t.Fatal(stderr)
+	}
+	data, err := os.ReadFile("classes/Main.class")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := parseClassFile(data)
+	if err != nil || info.MajorVersion != 69 {
+		t.Fatalf("expected Java 25 bytecode, got %+v, %v", info, err)
+	}
+	// A stricter target must also apply to dependencies and avoid the Java 25 cache.
+	if code, _, stderr := execCLI(t, cache, "", "build", "--release", "17", "app"); code == 0 || !strings.Contains(stderr, "getFirst") {
+		t.Fatalf("expected Java 17 API check to reject List.getFirst: %s", stderr)
+	}
+}
+
 func TestCLIBuildDefaultOutputReleaseAndUTF8(t *testing.T) {
 	cacheDir := t.TempDir()
 	workDir := t.TempDir()

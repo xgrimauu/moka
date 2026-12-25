@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -449,8 +448,9 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 		}
 
 		subOpts := opts
-		if hasSub && subManifest.Java > 0 && subOpts.Release == "" {
-			subOpts.Release = strconv.Itoa(subManifest.Java)
+		// A root target still takes precedence when it uses javac's default.
+		if subOpts.Release == "" && rootManifest.Java <= 0 {
+			subOpts.Release = subManifest.javacRelease()
 		}
 		compileResult, err := compileTargetWithInputs(jdk, cacheDir, absDir, subOpts, BuildInputs{
 			Classpath:       depClasspath,
