@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const cacheFormatVersion = "moka-cache-v4"
+const cacheFormatVersion = "moka-cache-v5"
 
 type sourceFile struct {
 	AbsPath string

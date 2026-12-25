@@ -373,7 +373,7 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 
 	classesDir := filepath.Join(entryDir, "classes")
 	if !effectiveOptions.NoCache && scopeKey != "" && len(sources) >= 2 {
-		if incrementalState, err := buildFullIncState(buildKey, classesDir, sources); err == nil {
+		if incrementalState, err := buildFullIncState(buildKey, classesDir, sources, len(inputs.ProcessorPath) > 0); err == nil {
 			_ = saveIncState(cacheDir, scopeKey, incrementalState)
 		}
 	}

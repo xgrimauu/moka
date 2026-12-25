@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,7 +20,7 @@ import (
 	"time"
 )
 
-const incrementalFormatVersion = 1
+const incrementalFormatVersion = 4
 
 type IncClassInfo struct {
 	BinaryName     string   `json:"binary_name"`
@@ -26,6 +28,10 @@ type IncClassInfo struct {
 	ABIHash        string   `json:"abi_hash"`
 	AnnotationHash string   `json:"annotation_hash"`
 	Refs           []string `json:"refs,omitempty"`
+	// Supers lists the project's classes among the superclass and interfaces.
+	Supers []string `json:"supers,omitempty"`
+	// DeclaresConstants is set when the class has a non-private compile-time constant.
+	DeclaresConstants bool `json:"declares_constants,omitempty"`
 }
 
 type IncState struct {
@@ -33,6 +39,10 @@ type IncState struct {
 	BuildKey   string                  `json:"build_key"`
 	FileHashes map[string]string       `json:"file_hashes"`
 	Classes    map[string]IncClassInfo `json:"classes"`
+	// ExtraOutputs lists the output files that are not in Classes: resources and module-info.class.
+	ExtraOutputs []string `json:"extra_outputs,omitempty"`
+	// AnnotationHashes holds hashJavaAnnotations per source; only builds with processors fill it.
+	AnnotationHashes map[string]string `json:"annotation_hashes,omitempty"`
 }
 
 func computeIncrementalScopeKey(jdk JDK, label string, sources []sourceFile, opts CompileOptions, tokens []string) string {
@@ -112,6 +122,162 @@ func hashSourceFiles(sources []sourceFile) map[string]string {
 	return hashes
 }
 
+// ignoredAnnotations are the java.lang SOURCE-retention annotations no processor acts on; editing
+// them must not force a full build.
+var ignoredAnnotations = map[string]bool{
+	"Override": true, "java.lang.Override": true,
+	"SuppressWarnings": true, "java.lang.SuppressWarnings": true,
+}
+
+// hashJavaAnnotations hashes every annotation usage in Java source, in order: the qualified name and
+// the balanced-paren argument text. Comments, string and char literals, text blocks, @interface
+// declarations and ignoredAnnotations are skipped, and whitespace counts only where it separates two
+// identifier characters.
+func hashJavaAnnotations(source []byte) string {
+	hasher := sha256.New()
+	length := len(source)
+	for pos := 0; pos < length; {
+		if end := javaCommentEnd(source, pos); end > pos {
+			pos = end
+			continue
+		}
+		if char := source[pos]; char == '"' || char == '\'' {
+			pos = javaLiteralEnd(source, pos)
+			continue
+		} else if char != '@' {
+			pos++
+			continue
+		}
+		var name []byte
+		pos++
+		for {
+			start := skipJavaTrivia(source, pos)
+			end := start
+			for end < length && isJavaIdentByte(source[end]) {
+				end++
+			}
+			if end == start {
+				break
+			}
+			name = append(name, source[start:end]...)
+			pos = end
+			if next := skipJavaTrivia(source, end); next < length && source[next] == '.' {
+				name = append(name, '.')
+				pos = next + 1
+				continue
+			}
+			break
+		}
+		if len(name) == 0 || string(name) == "interface" {
+			continue
+		}
+		// An ignored annotation's arguments are still consumed, so nothing in them is hashed.
+		var sink io.Writer = hasher
+		if ignoredAnnotations[string(name)] {
+			sink = io.Discard
+		}
+		sink.Write(name)
+		if next := skipJavaTrivia(source, pos); next < length && source[next] == '(' {
+			depth, spaced := 0, false
+			var last byte
+			for pos = next; pos < length; {
+				if end := javaCommentEnd(source, pos); end > pos {
+					pos, spaced = end, true
+					continue
+				}
+				char := source[pos]
+				if isJavaSpace(char) {
+					pos, spaced = pos+1, true
+					continue
+				}
+				if spaced && isJavaIdentByte(last) && isJavaIdentByte(char) {
+					sink.Write([]byte{' '})
+				}
+				spaced = false
+				end := pos + 1
+				if char == '"' || char == '\'' {
+					end = javaLiteralEnd(source, pos)
+				}
+				sink.Write(source[pos:end])
+				last, pos = source[end-1], end
+				if char == '(' {
+					depth++
+				} else if char == ')' {
+					if depth--; depth == 0 {
+						break
+					}
+				}
+			}
+		}
+		sink.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(hasher.Sum(nil)[:16])
+}
+
+// skipJavaTrivia returns the index of the first byte at or after pos that is not whitespace or comment.
+func skipJavaTrivia(source []byte, pos int) int {
+	for pos < len(source) {
+		if end := javaCommentEnd(source, pos); end > pos {
+			pos = end
+		} else if isJavaSpace(source[pos]) {
+			pos++
+		} else {
+			break
+		}
+	}
+	return pos
+}
+
+// javaCommentEnd returns the index after the comment starting at pos, or pos if none starts there.
+func javaCommentEnd(source []byte, pos int) int {
+	if pos+1 >= len(source) || source[pos] != '/' {
+		return pos
+	}
+	switch source[pos+1] {
+	case '/':
+		end := bytes.IndexAny(source[pos:], "\r\n")
+		if end < 0 {
+			return len(source)
+		}
+		return pos + end
+	case '*':
+		end := bytes.Index(source[pos+2:], []byte("*/"))
+		if end < 0 {
+			return len(source)
+		}
+		return pos + 2 + end + 2
+	}
+	return pos
+}
+
+// javaLiteralEnd returns the index after the string literal, char literal or text block at pos.
+func javaLiteralEnd(source []byte, pos int) int {
+	quote, closing := source[pos], source[pos:pos+1]
+	if bytes.HasPrefix(source[pos:], []byte(`"""`)) {
+		closing = source[pos : pos+3]
+	}
+	for end := pos + len(closing); end < len(source); end++ {
+		switch {
+		case source[end] == '\\':
+			end++
+		case len(closing) == 1 && (source[end] == '\n' || source[end] == '\r'):
+			return end
+		case source[end] == quote && bytes.HasPrefix(source[end:], closing):
+			return end + len(closing)
+		}
+	}
+	return len(source)
+}
+
+func isJavaSpace(char byte) bool {
+	return char == ' ' || char == '\t' || char == '\r' || char == '\n' || char == '\f'
+}
+
+// isJavaIdentByte accepts ASCII identifier characters and every byte of a non-ASCII UTF-8 character.
+func isJavaIdentByte(char byte) bool {
+	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '_' || char == '$' || char >= 0x80
+}
+
 func buildSourceOwnerLookup(sources []sourceFile) (pkgBaseToRel map[string]string, relToPkg map[string]string) {
 	pkgBaseToRel = make(map[string]string, len(sources))
 	relToPkg = make(map[string]string, len(sources))
@@ -150,96 +316,68 @@ func resolveClassOwner(relClassPath, sourceFile string, pkgBaseToRel map[string]
 
 // extractJavaPackage reads the package declaration from Java source, skipping comments and whitespace.
 func extractJavaPackage(source []byte) string {
-	pos, length := 0, len(source)
-	skipWSAndComments := func() {
-		for pos < length {
-			char := source[pos]
-			if char == ' ' || char == '\t' || char == '\r' || char == '\n' || char == '\f' {
-				pos++
-				continue
-			}
-			if char == '/' && pos+1 < length && source[pos+1] == '/' {
-				pos += 2
-				for pos < length && source[pos] != '\n' {
-					pos++
-				}
-				continue
-			}
-			if char == '/' && pos+1 < length && source[pos+1] == '*' {
-				pos += 2
-				for pos+1 < length && !(source[pos] == '*' && source[pos+1] == '/') {
-					pos++
-				}
-				if pos+1 < length {
-					pos += 2
-				}
-				continue
-			}
-			break
-		}
-	}
+	pos := 0
 	// Strip optional UTF-8 BOM.
-	if length >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF {
+	if bytes.HasPrefix(source, []byte{0xEF, 0xBB, 0xBF}) {
 		pos = 3
 	}
-	skipWSAndComments()
-	if pos+7 >= length || string(source[pos:pos+7]) != "package" {
+	pos = skipJavaTrivia(source, pos)
+	if pos+7 >= len(source) || string(source[pos:pos+7]) != "package" || isJavaIdentByte(source[pos+7]) {
 		return ""
 	}
-	if pos+7 < length {
-		nextChar := source[pos+7]
-		if (nextChar >= 'a' && nextChar <= 'z') || (nextChar >= 'A' && nextChar <= 'Z') || (nextChar >= '0' && nextChar <= '9') || nextChar == '_' || nextChar == '$' {
-			return ""
-		}
-	}
-	pos += 7
 	var builder strings.Builder
-	for pos < length {
-		skipWSAndComments()
-		if pos >= length || source[pos] == ';' {
-			break
-		}
+	for pos = skipJavaTrivia(source, pos+7); pos < len(source) && source[pos] != ';'; pos = skipJavaTrivia(source, pos+1) {
 		builder.WriteByte(source[pos])
-		pos++
 	}
 	return builder.String()
 }
 
-func scanIncClasses(dir string, pkgBaseToRel map[string]string) (map[string]IncClassInfo, error) {
-	classes := make(map[string]IncClassInfo)
-	err := filepath.WalkDir(dir, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
+func scanIncClasses(dir string, pkgBaseToRel map[string]string) (classes map[string]IncClassInfo, extraOutputs []string, err error) {
+	classes = make(map[string]IncClassInfo)
+	err = filepath.WalkDir(dir, func(filePath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
 			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".class") || entry.Name() == "module-info.class" {
-			return nil
 		}
 		relPath, err := filepath.Rel(dir, filePath)
 		if err != nil {
 			return err
 		}
 		relSlash := filepath.ToSlash(relPath)
-		data, err := os.ReadFile(filePath)
+		if !strings.HasSuffix(entry.Name(), ".class") || entry.Name() == "module-info.class" {
+			extraOutputs = append(extraOutputs, relSlash)
+			return nil
+		}
+		info, err := readIncClassInfo(filePath, relSlash, pkgBaseToRel)
 		if err != nil {
 			return err
 		}
-		abi, err := parseClassABI(data)
-		if err != nil {
-			return fmt.Errorf("parse ABI for %s: %w", relSlash, err)
-		}
-		classes[relSlash] = IncClassInfo{
-			BinaryName:     abi.BinaryName,
-			OwnerSource:    resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
-			ABIHash:        abi.ABIHash,
-			AnnotationHash: abi.AnnotationHash,
-			Refs:           abi.Refs,
-		}
+		classes[relSlash] = info
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return classes, nil
+	return classes, extraOutputs, nil
+}
+
+func readIncClassInfo(filePath, relSlash string, pkgBaseToRel map[string]string) (IncClassInfo, error) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return IncClassInfo{}, err
+	}
+	abi, err := parseClassABI(data)
+	if err != nil {
+		return IncClassInfo{}, fmt.Errorf("parse ABI for %s: %w", relSlash, err)
+	}
+	return IncClassInfo{
+		BinaryName:        abi.BinaryName,
+		OwnerSource:       resolveClassOwner(relSlash, abi.SourceFile, pkgBaseToRel),
+		ABIHash:           abi.ABIHash,
+		AnnotationHash:    abi.AnnotationHash,
+		Refs:              abi.Refs,
+		Supers:            abi.Supers,
+		DeclaresConstants: len(abi.Constants) > 0,
+	}, nil
 }
 
 func filterInternalRefs(refs []string, projectClasses map[string]bool) []string {
@@ -252,9 +390,9 @@ func filterInternalRefs(refs []string, projectClasses map[string]bool) []string 
 	return internal
 }
 
-func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncState, error) {
+func buildFullIncState(buildKey, classesDir string, sources []sourceFile, hasProcessors bool) (*IncState, error) {
 	pkgBaseToRel, _ := buildSourceOwnerLookup(sources)
-	classes, err := scanIncClasses(classesDir, pkgBaseToRel)
+	classes, extraOutputs, err := scanIncClasses(classesDir, pkgBaseToRel)
 	if err != nil {
 		return nil, err
 	}
@@ -264,13 +402,23 @@ func buildFullIncState(buildKey, classesDir string, sources []sourceFile) (*IncS
 	}
 	for relClassPath, info := range classes {
 		info.Refs = filterInternalRefs(info.Refs, projectClasses)
+		info.Supers = filterInternalRefs(info.Supers, projectClasses)
 		classes[relClassPath] = info
 	}
+	var annotationHashes map[string]string
+	if hasProcessors {
+		annotationHashes = make(map[string]string, len(sources))
+		for _, source := range sources {
+			annotationHashes[source.RelPath] = hashJavaAnnotations(source.Bytes)
+		}
+	}
 	return &IncState{
-		Version:    incrementalFormatVersion,
-		BuildKey:   buildKey,
-		FileHashes: hashSourceFiles(sources),
-		Classes:    classes,
+		Version:          incrementalFormatVersion,
+		BuildKey:         buildKey,
+		FileHashes:       hashSourceFiles(sources),
+		Classes:          classes,
+		ExtraOutputs:     extraOutputs,
+		AnnotationHashes: annotationHashes,
 	}, nil
 }
 
@@ -337,16 +485,26 @@ func tryIncrementalCompile(
 	pkgBaseToRel, relToPkg := buildSourceOwnerLookup(sources)
 	hasProcessors := len(inputs.ProcessorPath) > 0
 
+	// SOURCE-retention annotations leave no trace in class files, so compare the annotation usage in
+	// the text: adding, removing or changing one can add, drop or change processor output. Added
+	// sources need no hash: one that declares a class falls back below, and a missing hash on a
+	// later edit falls back too.
+	if hasProcessors {
+		for _, relPath := range modified {
+			if hashJavaAnnotations(sourceByRel[relPath].Bytes) != prevState.AnnotationHashes[relPath] {
+				return CompileResult{}, false, nil
+			}
+		}
+	}
+
 	// Build indexes from previous state.
 	classToSource := make(map[string]string, len(prevState.Classes))
 	sourceToPrevClasses := make(map[string]map[string]IncClassInfo)
-	prevGeneratedByRel := make(map[string]IncClassInfo)
-	for relClassPath, classInfo := range prevState.Classes {
+	for _, classInfo := range prevState.Classes {
 		if classInfo.OwnerSource == "" {
 			if !hasProcessors {
 				return CompileResult{}, false, nil
 			}
-			prevGeneratedByRel[relClassPath] = classInfo
 			continue
 		}
 		classToSource[classInfo.BinaryName] = classInfo.OwnerSource
@@ -358,19 +516,13 @@ func tryIncrementalCompile(
 		ownerClasses[classInfo.BinaryName] = classInfo
 	}
 
-	// Reverse dependency graph: ownerSource -> set of dependent sources, plus binaryName -> dependent sources.
+	// Reverse dependency graph: ownerSource -> set of dependent sources.
 	reverseBySource := make(map[string]map[string]bool)
-	reverseByClass := make(map[string]map[string]bool)
 	for _, classInfo := range prevState.Classes {
 		if classInfo.OwnerSource == "" {
 			continue
 		}
 		for _, ref := range classInfo.Refs {
-			if reverseByClass[ref] == nil {
-				reverseByClass[ref] = make(map[string]bool)
-			}
-			reverseByClass[ref][classInfo.OwnerSource] = true
-
 			targetSource := classToSource[ref]
 			if targetSource != "" && targetSource != classInfo.OwnerSource {
 				if reverseBySource[targetSource] == nil {
@@ -412,51 +564,81 @@ func tryIncrementalCompile(
 		return CompileResult{}, false, err
 	}
 	defer os.RemoveAll(workDir)
+	// Rounds compile into a small dir seeded with the previous resources and module-info.class, so
+	// processors find their earlier resources in CLASS_OUTPUT; earlier generated classes stay
+	// readable on the classpath. It must be named "classes" like a full build's output: avaje's
+	// APContext strips "/classes" from CLASS_OUTPUT to place avaje-processors.txt beside it.
+	roundOutputDir := filepath.Join(workDir, "classes")
+	if err := seedExtraOutputs(prevClassesDir, roundOutputDir, prevState.ExtraOutputs); err != nil {
+		return CompileResult{}, false, err
+	}
 
-	var finalIncOutDir string
-	var finalNewClasses map[string]IncClassInfo
-	var finalDiagnostics string
-	usedWorker := false
+	// The next cache entry: a copy of the previous one without the classes of the dirty sources.
+	// It is built once the build is known to succeed, or before round 1 when this build removed
+	// classes, because the previous entry would still provide them to javac.
+	var stagingDir, stagingClassesDir string
+	defer func() {
+		if stagingDir != "" {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+	stageEntry := func() error {
+		var err error
+		if stagingDir, err = os.MkdirTemp(tmpRoot, "build-*"); err != nil {
+			return err
+		}
+		stagingClassesDir = filepath.Join(stagingDir, "classes")
+		if err := copyTree(prevClassesDir, stagingClassesDir); err != nil {
+			return err
+		}
+		return removeOwnedClasses(stagingClassesDir, prevState.Classes, dirtySet)
+	}
 
-	for round := 0; round < 2; round++ {
-		incOutDir := filepath.Join(workDir, fmt.Sprintf("out-%d", round))
-		if err := os.MkdirAll(incOutDir, 0o755); err != nil {
+	// Classes of clean sources come from the previous entry; its stale classes of dirty sources are
+	// shadowed by the sources on the command line.
+	classpathEntries := make([]string, 0, len(inputs.Classpath)+2)
+	classpathEntries = append(classpathEntries, roundOutputDir, prevClassesDir)
+	classpathEntries = append(classpathEntries, inputs.Classpath...)
+
+	// With module-info.class in -d, javac compiles the dirty sources as members of that module, which
+	// cannot read the classpath. The previous classes join the module through --patch-module instead.
+	var moduleName string
+	if slices.Contains(prevState.ExtraOutputs, "module-info.class") {
+		data, err := os.ReadFile(filepath.Join(prevClassesDir, "module-info.class"))
+		if err != nil {
 			return CompileResult{}, false, err
 		}
-
-		// On round 0, javac prefers source files passed on the command line over .class files
-		// in prevClassesDir, avoiding copying the full class tree before compilation.
-		// On round 1 (ABI/removal propagation), stage a filtered classpath without dirty classes.
-		roundClasspath := prevClassesDir
-		if round > 0 {
-			stageClasspath := filepath.Join(workDir, fmt.Sprintf("stage-%d", round))
-			if err := os.MkdirAll(stageClasspath, 0o755); err != nil {
-				return CompileResult{}, false, err
-			}
-			if err := copyUntouchedClassesParallel(prevClassesDir, stageClasspath, prevState.Classes, dirtySet, nil); err != nil {
-				return CompileResult{}, false, err
-			}
-			roundClasspath = stageClasspath
+		if moduleName, err = parseModuleName(data); err != nil {
+			return CompileResult{}, false, nil
 		}
+	}
 
+	var compiledClasses map[string]IncClassInfo
+	var finalDiagnostics, generatedDir string
+	usedWorker := false
+	// Binary names of dirty sources' classes whose ABI differs from the previous build.
+	abiChangedClasses := make(map[string]bool)
+	// Dirty sources whose constants were compared already; a later round compiles them the same way.
+	constantsChecked := make(map[string]bool)
+
+	for round := 0; ; round++ {
 		dirtyRelPaths := slices.Sorted(maps.Keys(dirtySet))
 		dirtyPaths := make([]string, len(dirtyRelPaths))
 		for i, relPath := range dirtyRelPaths {
 			dirtyPaths[i] = sourceByRel[relPath].AbsPath
 		}
 
-		classpathEntries := make([]string, 0, len(inputs.Classpath)+1)
-		classpathEntries = append(classpathEntries, roundClasspath)
-		classpathEntries = append(classpathEntries, inputs.Classpath...)
-
-		var generatedDir string
 		if hasProcessors {
 			generatedDir = filepath.Join(workDir, fmt.Sprintf("gen-%d", round))
 			if err := os.MkdirAll(generatedDir, 0o755); err != nil {
 				return CompileResult{}, false, err
 			}
 		}
-		javacOpts := buildJavacOptions(incOutDir, classpathEntries, inputs.ProcessorPath, generatedDir, opts.Release, opts.EnablePreview)
+		var moduleOpts []string
+		if moduleName != "" {
+			moduleOpts = []string{"--patch-module", moduleName + "=" + classpathEntries[1]}
+		}
+		javacOpts := buildJavacOptions(roundOutputDir, classpathEntries, inputs.ProcessorPath, generatedDir, opts.Release, opts.EnablePreview, moduleOpts...)
 
 		diagnostics, workerOK, compileErr := runJavac(jdk, cacheDir, opts, javacOpts, dirtyPaths)
 		if compileErr != nil {
@@ -465,57 +647,50 @@ func tryIncrementalCompile(
 		usedWorker = workerOK
 		finalDiagnostics = diagnostics
 
-		newClasses, err := scanIncClasses(incOutDir, pkgBaseToRel)
-		if err != nil {
+		var consistent bool
+		compiledClasses, consistent, err = inspectRoundOutput(roundOutputDir, prevClassesDir, prevState.Classes, dirtySet, pkgBaseToRel)
+		if err != nil || !consistent {
 			return CompileResult{}, false, nil
 		}
-
-		// Check ABI and annotation changes for every dirty source and any processor-generated classes.
-		newBySource := make(map[string]map[string]IncClassInfo)
-		abiChangedSources := make(map[string]bool)
-		abiChangedGenerated := make(map[string]bool)
-
-		for relClassPath, classInfo := range newClasses {
-			if classInfo.OwnerSource == "" {
-				if !hasProcessors {
-					return CompileResult{}, false, nil
-				}
-				prevGenerated, existed := prevGeneratedByRel[relClassPath]
-				if !existed {
-					// Brand-new generated class: fall back to full compile to ensure full processor graph consistency.
-					return CompileResult{}, false, nil
-				}
-				if prevGenerated.ABIHash != classInfo.ABIHash {
-					abiChangedGenerated[classInfo.BinaryName] = true
-				}
-				continue
+		uncheckedConstants := make(map[string]bool)
+		for relPath := range dirtySet {
+			if !constantsChecked[relPath] {
+				constantsChecked[relPath] = true
+				uncheckedConstants[relPath] = true
 			}
+		}
+
+		// Check ABI and annotation changes for every dirty source.
+		newBySource := make(map[string]map[string]IncClassInfo)
+		compiledNames := make(map[string]bool, len(compiledClasses))
+		abiChangedSources := make(map[string]bool)
+		for _, classInfo := range compiledClasses {
 			ownerClasses := newBySource[classInfo.OwnerSource]
 			if ownerClasses == nil {
 				ownerClasses = make(map[string]IncClassInfo)
 				newBySource[classInfo.OwnerSource] = ownerClasses
 			}
 			ownerClasses[classInfo.BinaryName] = classInfo
+			compiledNames[classInfo.BinaryName] = true
 		}
 
 		classRemoved := false
 		for relPath := range dirtySet {
 			prevClasses := sourceToPrevClasses[relPath]
-			compiledClasses := newBySource[relPath]
+			sourceClasses := newBySource[relPath]
 			for prevBinaryName := range prevClasses {
-				if _, stillThere := compiledClasses[prevBinaryName]; !stillThere {
+				if !compiledNames[prevBinaryName] {
 					classRemoved = true
-					break
 				}
 			}
-			if len(prevClasses) != len(compiledClasses) {
+			if len(prevClasses) != len(sourceClasses) {
 				if hasProcessors {
 					return CompileResult{}, false, nil
 				}
 				abiChangedSources[relPath] = true
 				continue
 			}
-			for binaryName, newClassInfo := range compiledClasses {
+			for binaryName, newClassInfo := range sourceClasses {
 				prevClassInfo, existed := prevClasses[binaryName]
 				if !existed {
 					if hasProcessors {
@@ -530,61 +705,76 @@ func tryIncrementalCompile(
 				}
 				if prevClassInfo.ABIHash != newClassInfo.ABIHash {
 					abiChangedSources[relPath] = true
-					break
+					abiChangedClasses[binaryName] = true
 				}
 			}
 		}
 
-		// Collect transitive dependents of any ABI-changed sources or generated classes.
-		nextDependents := collectTransitiveDependents(abiChangedSources, abiChangedGenerated, dirtySet, reverseBySource, reverseByClass)
-		if len(nextDependents) == 0 && !(round == 0 && classRemoved) {
-			finalIncOutDir = incOutDir
-			finalNewClasses = newClasses
+		// javac inlines constants into case labels and annotation values without referencing the
+		// owner class, so the reverse graph misses those users. They count as ABI-changed: annotation
+		// values are part of their ABI.
+		constantClasses, err := constantChangedClasses(uncheckedConstants, sourceToPrevClasses, newBySource, prevClassesDir, roundOutputDir)
+		if err != nil {
+			return CompileResult{}, false, nil
+		}
+		// Generated sources are not scanned, and a generated user holds no reference to its constant.
+		if hasProcessors && len(constantClasses) > 0 {
+			return CompileResult{}, false, nil
+		}
+		constantUsers := inlinedConstantUsers(constantClasses, sources, dirtySet, prevState.Classes, sourceToPrevClasses, reverseBySource)
+		maps.Copy(abiChangedSources, constantUsers)
+		nextDependents := collectTransitiveDependents(abiChangedSources, dirtySet, reverseBySource)
+		maps.Copy(nextDependents, constantUsers)
+		if len(nextDependents) == 0 && (round == 1 || !classRemoved) {
 			break
 		}
-
 		if round == 1 || (len(dirtySet)+len(nextDependents))*100 > len(sources)*40 {
 			return CompileResult{}, false, nil
 		}
 		for dependent := range nextDependents {
 			dirtySet[dependent] = true
 		}
+		if classRemoved {
+			// Round 1 must not see the removed classes, which the previous entry still holds.
+			if err := stageEntry(); err != nil {
+				return CompileResult{}, false, err
+			}
+			classpathEntries[1] = stagingClassesDir
+		}
 	}
 
-	if finalIncOutDir == "" {
+	if hasProcessors && len(abiChangedClasses) > 0 && staleGeneratedClass(prevState.Classes, abiChangedClasses, generatedDir) {
 		return CompileResult{}, false, nil
 	}
 
-	// Assemble final cache entry: hard-link untouched classes + move freshly compiled classes.
-	stagingDir, err := os.MkdirTemp(tmpRoot, "build-*")
-	if err != nil {
-		return CompileResult{}, false, err
+	if stagingDir == "" {
+		if err := stageEntry(); err != nil {
+			return CompileResult{}, false, err
+		}
 	}
-	defer os.RemoveAll(stagingDir)
+	for relPath := range compiledClasses {
+		dstPath := filepath.Join(stagingClassesDir, filepath.FromSlash(relPath))
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			return CompileResult{}, false, err
+		}
+		if err := os.Rename(filepath.Join(roundOutputDir, filepath.FromSlash(relPath)), dstPath); err != nil {
+			return CompileResult{}, false, err
+		}
+	}
 
-	stagingClassesDir := filepath.Join(stagingDir, "classes")
-	if err := os.MkdirAll(stagingClassesDir, 0o755); err != nil {
-		return CompileResult{}, false, err
-	}
-
-	overwrittenPaths := make(map[string]bool, len(finalNewClasses))
-	for relPath := range finalNewClasses {
-		overwrittenPaths[relPath] = true
-	}
-	if err := copyUntouchedClassesParallel(prevClassesDir, stagingClassesDir, prevState.Classes, dirtySet, overwrittenPaths); err != nil {
-		return CompileResult{}, false, err
-	}
 	var mainClasses []MainCandidate
 	if inspectMain {
-		newMainClasses, err := findMainClasses(finalIncOutDir)
-		if err != nil {
-			return CompileResult{}, false, fmt.Errorf("inspect compiled classes: %w", err)
+		var newMainClasses []MainCandidate
+		for relPath := range compiledClasses {
+			candidate, isMain, err := readMainCandidate(filepath.Join(stagingClassesDir, filepath.FromSlash(relPath)))
+			if err != nil {
+				return CompileResult{}, false, fmt.Errorf("inspect compiled classes: %w", err)
+			}
+			if isMain {
+				newMainClasses = append(newMainClasses, candidate)
+			}
 		}
 		mainClasses = mergeMainCandidates(prevMeta.MainClasses, sourceToPrevClasses, dirtySet, newMainClasses)
-	}
-
-	if err := moveClassesTree(finalIncOutDir, stagingClassesDir); err != nil {
-		return CompileResult{}, false, err
 	}
 
 	meta := CacheMeta{
@@ -595,30 +785,34 @@ func tryIncrementalCompile(
 		return CompileResult{}, false, err
 	}
 
-	// Persist updated incremental state.
-	updatedClasses := make(map[string]IncClassInfo, len(prevState.Classes)+len(finalNewClasses))
-	projectClasses := make(map[string]bool, len(prevState.Classes)+len(finalNewClasses))
+	// Persist updated incremental state. Generated classes kept their bytes, so their entries carry over.
+	updatedClasses := make(map[string]IncClassInfo, len(prevState.Classes)+len(compiledClasses))
+	projectClasses := make(map[string]bool, len(prevState.Classes)+len(compiledClasses))
 	for relPath, classInfo := range prevState.Classes {
-		if dirtySet[classInfo.OwnerSource] || overwrittenPaths[relPath] {
+		if dirtySet[classInfo.OwnerSource] {
 			continue
 		}
 		updatedClasses[relPath] = classInfo
 		projectClasses[classInfo.BinaryName] = true
 	}
-	for relPath, classInfo := range finalNewClasses {
+	for relPath, classInfo := range compiledClasses {
 		updatedClasses[relPath] = classInfo
 		projectClasses[classInfo.BinaryName] = true
 	}
-	for relPath, classInfo := range finalNewClasses {
+	for relPath, classInfo := range compiledClasses {
 		classInfo.Refs = filterInternalRefs(classInfo.Refs, projectClasses)
+		classInfo.Supers = filterInternalRefs(classInfo.Supers, projectClasses)
 		updatedClasses[relPath] = classInfo
 	}
 
+	// A new extra output falls back, so the previous list still holds; so does a changed annotation hash.
 	_ = saveIncState(cacheDir, scopeKey, &IncState{
-		Version:    incrementalFormatVersion,
-		BuildKey:   buildKey,
-		FileHashes: fileHashes,
-		Classes:    updatedClasses,
+		Version:          incrementalFormatVersion,
+		BuildKey:         buildKey,
+		FileHashes:       fileHashes,
+		Classes:          updatedClasses,
+		ExtraOutputs:     prevState.ExtraOutputs,
+		AnnotationHashes: prevState.AnnotationHashes,
 	})
 
 	return CompileResult{
@@ -635,12 +829,277 @@ func tryIncrementalCompile(
 	}, true, nil
 }
 
+// seedExtraOutputs creates dstDir with a copy of the previous resources and module-info.class.
+// The state lists them, so the previous output is not walked.
+func seedExtraOutputs(srcDir, dstDir string, extraOutputs []string) error {
+	if err := os.Mkdir(dstDir, 0o755); err != nil {
+		return err
+	}
+	jobs := make([]copyJob, 0, len(extraOutputs))
+	madeDirs := map[string]bool{dstDir: true}
+	for _, relPath := range extraOutputs {
+		dstPath := filepath.Join(dstDir, filepath.FromSlash(relPath))
+		if parent := filepath.Dir(dstPath); !madeDirs[parent] {
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
+			madeDirs[parent] = true
+		}
+		jobs = append(jobs, copyJob{src: filepath.Join(srcDir, filepath.FromSlash(relPath)), dst: dstPath})
+	}
+	return runCopyJobsParallel(jobs)
+}
+
+// inspectRoundOutput walks the round's output dir after javac and returns the classes compiled
+// from dirty sources. consistent is false when javac or a processor wrote anything else: a new
+// file that no dirty source owns, a class at a path a clean source owns (a full build reports a
+// duplicate class), or bytes that differ from the previous entry's in a generated class, resource or
+// module-info.class.
+func inspectRoundOutput(outputDir, prevClassesDir string, prevClasses map[string]IncClassInfo, dirtySet map[string]bool, pkgBaseToRel map[string]string) (compiled map[string]IncClassInfo, consistent bool, err error) {
+	compiled = make(map[string]IncClassInfo)
+	consistent = true
+	err = filepath.WalkDir(outputDir, func(filePath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		relPath, err := filepath.Rel(outputDir, filePath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relPath)
+		if strings.HasSuffix(relSlash, ".class") && entry.Name() != "module-info.class" {
+			prevInfo, existed := prevClasses[relSlash]
+			if existed && prevInfo.OwnerSource != "" && !dirtySet[prevInfo.OwnerSource] {
+				consistent = false
+				return filepath.SkipAll
+			}
+			// Compiled: never in the previous output, or owned by a dirty source.
+			if !existed || prevInfo.OwnerSource != "" {
+				classInfo, err := readIncClassInfo(filePath, relSlash, pkgBaseToRel)
+				if err != nil {
+					return err
+				}
+				if !dirtySet[classInfo.OwnerSource] {
+					consistent = false
+					return filepath.SkipAll
+				}
+				compiled[relSlash] = classInfo
+				return nil
+			}
+		}
+		same, err := sameFileBytes(filePath, filepath.Join(prevClassesDir, relPath))
+		if err != nil {
+			return err
+		}
+		if !same {
+			consistent = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return compiled, consistent, err
+}
+
+// staleGeneratedClass reports whether an earlier generated class that was not regenerated in the
+// final round references a class whose ABI changed: its originating source was not recompiled, so
+// the processor never saw the changed type. A class counts as regenerated when its top-level source
+// is in the final round's -s dir: the class's own name, else the name with $-segments stripped from
+// the right (a nested class), since generated top-level names such as Foo$DI contain $ too. Classes
+// generated as bytecode or as secondary top-level classes never match, which errs toward a full build.
+func staleGeneratedClass(prevClasses map[string]IncClassInfo, abiChangedClasses map[string]bool, generatedDir string) bool {
+	for relPath, classInfo := range prevClasses {
+		if classInfo.OwnerSource != "" || !slices.ContainsFunc(classInfo.Refs, func(ref string) bool { return abiChangedClasses[ref] }) {
+			continue
+		}
+		name := strings.TrimSuffix(relPath, ".class")
+		for {
+			if _, err := os.Stat(filepath.Join(generatedDir, filepath.FromSlash(name)+".java")); err == nil {
+				break
+			}
+			cut := strings.LastIndexByte(name, '$')
+			if cut <= strings.LastIndexByte(name, '/') {
+				return true
+			}
+			name = name[:cut]
+		}
+	}
+	return false
+}
+
+// sameFileBytes reports whether outputPath has the bytes of prevPath; false when prevPath does not exist.
+func sameFileBytes(outputPath, prevPath string) (bool, error) {
+	prevData, err := os.ReadFile(prevPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	outputData, err := os.ReadFile(outputPath)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(prevData, outputData), nil
+}
+
+// removeOwnedClasses deletes from classesDir the previous class files owned by the given sources.
+func removeOwnedClasses(classesDir string, prevClasses map[string]IncClassInfo, owners map[string]bool) error {
+	for relPath, classInfo := range prevClasses {
+		if !owners[classInfo.OwnerSource] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(classesDir, filepath.FromSlash(relPath))); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// constantChangedClasses returns, mapped to their sources, the classes of the given dirty sources
+// that may change what a constant use such as Consts.N or Sub.Inner.N compiles to: the class is
+// new (a member class can shadow an inherited one) or was removed, or compared with its previous
+// class file its non-private constants (added ones too, which can shadow an inherited one), access
+// flags, superclass or interfaces changed. Only classes whose ABI changed are read, from the
+// previous entry and the round's output.
+func constantChangedClasses(dirtySources map[string]bool, sourceToPrevClasses, newBySource map[string]map[string]IncClassInfo, prevClassesDir, roundOutputDir string) (map[string]string, error) {
+	changed := make(map[string]string)
+	for relPath := range dirtySources {
+		for binaryName := range newBySource[relPath] {
+			if _, existed := sourceToPrevClasses[relPath][binaryName]; !existed && !isLocalOrAnonymous(binaryName) {
+				changed[binaryName] = relPath
+			}
+		}
+		for binaryName, prevInfo := range sourceToPrevClasses[relPath] {
+			if isLocalOrAnonymous(binaryName) {
+				continue
+			}
+			newInfo, compiled := newBySource[relPath][binaryName]
+			if !compiled {
+				changed[binaryName] = relPath
+				continue
+			}
+			if newInfo.ABIHash == prevInfo.ABIHash {
+				continue
+			}
+			classPath := filepath.FromSlash(strings.ReplaceAll(binaryName, ".", "/")) + ".class"
+			prevABI, err := readClassABI(filepath.Join(prevClassesDir, classPath))
+			if err != nil {
+				return nil, err
+			}
+			newABI, err := readClassABI(filepath.Join(roundOutputDir, classPath))
+			if err != nil {
+				return nil, err
+			}
+			if prevABI.Hierarchy != newABI.Hierarchy || !maps.Equal(prevABI.Constants, newABI.Constants) {
+				changed[binaryName] = relPath
+			}
+		}
+	}
+	return changed, nil
+}
+
+// isLocalOrAnonymous reports whether binaryName is a local or anonymous class ($1Local, $1), which
+// no other file can name.
+func isLocalOrAnonymous(binaryName string) bool {
+	dollar := strings.LastIndexByte(binaryName, '$')
+	return dollar >= 0 && dollar+1 < len(binaryName) && binaryName[dollar+1] >= '0' && binaryName[dollar+1] <= '9'
+}
+
+func readClassABI(classPath string) (classABIInfo, error) {
+	data, err := os.ReadFile(classPath)
+	if err != nil {
+		return classABIInfo{}, err
+	}
+	return parseClassABI(data)
+}
+
+// inlinedConstantUsers returns the clean sources that may hold an inlined copy of a constant of
+// constantClasses: those whose text spells, as an identifier, the top-level name of a possible
+// qualifier. A case label or annotation value from another file names a constant through its
+// class or a subtype that inherits it, qualified, imported or statically imported, and each of
+// these spells the top-level name. The qualifiers are constantClasses, the dependents that declare
+// constants (they may derive one from a changed constant, as in Other.M = Consts.N + 1), and the
+// subtypes of both. Matches in comments and strings only add files to recompile.
+func inlinedConstantUsers(constantClasses map[string]string, sources []sourceFile, dirtySet map[string]bool, prevClasses map[string]IncClassInfo, sourceToPrevClasses map[string]map[string]IncClassInfo, reverseBySource map[string]map[string]bool) map[string]bool {
+	if len(constantClasses) == 0 {
+		return nil
+	}
+	constantSources := make(map[string]bool)
+	qualifiers := make([]string, 0, len(constantClasses))
+	for binaryName, relPath := range constantClasses {
+		constantSources[relPath] = true
+		qualifiers = append(qualifiers, binaryName)
+	}
+	// The dependents are recompiled anyway, so they need no scan.
+	dependents := collectTransitiveDependents(constantSources, nil, reverseBySource)
+	for dependent := range dependents {
+		for binaryName, classInfo := range sourceToPrevClasses[dependent] {
+			if classInfo.DeclaresConstants {
+				qualifiers = append(qualifiers, binaryName)
+			}
+		}
+	}
+	subtypes := make(map[string][]string)
+	for _, classInfo := range prevClasses {
+		for _, super := range classInfo.Supers {
+			subtypes[super] = append(subtypes[super], classInfo.BinaryName)
+		}
+	}
+	names := make(map[string]bool)
+	seen := make(map[string]bool)
+	for len(qualifiers) > 0 {
+		binaryName := qualifiers[len(qualifiers)-1]
+		qualifiers = qualifiers[:len(qualifiers)-1]
+		if seen[binaryName] || isLocalOrAnonymous(binaryName) {
+			continue
+		}
+		seen[binaryName] = true
+		// A top-level class whose name holds $ is spelled whole; a nested one through its top-level name.
+		simpleName := binaryName[strings.LastIndexByte(binaryName, '.')+1:]
+		names[simpleName] = true
+		if dollar := strings.IndexByte(simpleName, '$'); dollar > 0 {
+			names[simpleName[:dollar]] = true
+		}
+		qualifiers = append(qualifiers, subtypes[binaryName]...)
+		// A member class is also reached through the subtypes of its enclosing classes (Sub.Inner.N).
+		if dollar := strings.LastIndexByte(binaryName, '$'); dollar > 0 {
+			qualifiers = append(qualifiers, binaryName[:dollar])
+		}
+	}
+	users := make(map[string]bool)
+	for _, source := range sources {
+		if !dirtySet[source.RelPath] && !dependents[source.RelPath] && mentionsIdentifier(source.Bytes, names) {
+			users[source.RelPath] = true
+		}
+	}
+	return users
+}
+
+// mentionsIdentifier reports whether source holds one of names as a whole identifier.
+func mentionsIdentifier(source []byte, names map[string]bool) bool {
+	for pos := 0; pos < len(source); {
+		if !isJavaIdentByte(source[pos]) {
+			pos++
+			continue
+		}
+		start := pos
+		for pos < len(source) && isJavaIdentByte(source[pos]) {
+			pos++
+		}
+		if names[string(source[start:pos])] {
+			return true
+		}
+	}
+	return false
+}
+
 func collectTransitiveDependents(
 	abiChangedSources map[string]bool,
-	abiChangedGenerated map[string]bool,
 	alreadyDirty map[string]bool,
 	reverseBySource map[string]map[string]bool,
-	reverseByClass map[string]map[string]bool,
 ) map[string]bool {
 	dependents := make(map[string]bool)
 	var queue []string
@@ -663,12 +1122,6 @@ func collectTransitiveDependents(
 			enqueue(dependent)
 		}
 	}
-	for generatedClass := range abiChangedGenerated {
-		for dependent := range reverseByClass[generatedClass] {
-			enqueue(dependent)
-		}
-	}
-
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
@@ -726,48 +1179,13 @@ func runCopyJobsParallel(jobs []copyJob) error {
 	return firstErr
 }
 
-func copyUntouchedClassesParallel(srcRoot, dstRoot string, prevClasses map[string]IncClassInfo, dirtySources, skipRelPaths map[string]bool) error {
-	jobs := make([]copyJob, 0, len(prevClasses))
-	madeDirs := make(map[string]bool)
-	for relPath, classInfo := range prevClasses {
-		if dirtySources[classInfo.OwnerSource] || (skipRelPaths != nil && skipRelPaths[relPath]) {
-			continue
-		}
-		srcPath := filepath.Join(srcRoot, filepath.FromSlash(relPath))
-		dstPath := filepath.Join(dstRoot, filepath.FromSlash(relPath))
-		dstDir := filepath.Dir(dstPath)
-		if !madeDirs[dstDir] {
-			if err := os.MkdirAll(dstDir, 0o755); err != nil {
-				return err
-			}
-			madeDirs[dstDir] = true
-		}
-		jobs = append(jobs, copyJob{src: srcPath, dst: dstPath})
-	}
-	return runCopyJobsParallel(jobs)
-}
-
-func moveClassesTree(srcRoot, dstRoot string) error {
-	return filepath.WalkDir(srcRoot, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		relPath, err := filepath.Rel(srcRoot, filePath)
-		if err != nil {
-			return err
-		}
-		dstPath := filepath.Join(dstRoot, relPath)
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-			return err
-		}
-		if err := os.Rename(filePath, dstPath); err != nil {
-			return copySingleFile(filePath, dstPath)
-		}
+// copyTree copies every file under srcDir into dstDir, which must not exist yet. It clones the
+// tree when the platform and file system allow it and copies file by file otherwise.
+func copyTree(srcDir, dstDir string) error {
+	if cloneTree(srcDir, dstDir) == nil {
 		return nil
-	})
+	}
+	return copyClassesDir(srcDir, dstDir)
 }
 
 func copySingleFile(srcPath, dstPath string) error {
