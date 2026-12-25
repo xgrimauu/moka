@@ -87,10 +87,10 @@ moka run
 
 ### Try a JSON service
 
-Try the [moka-web v0.3.0](https://github.com/xgrimauu/moka-web/tree/v0.3.0) example. It tests and runs a POST endpoint that echoes a Java record.
+Try the [moka-web v0.4.0](https://github.com/xgrimauu/moka-web/tree/v0.4.0) example. It tests and runs a POST endpoint that echoes a Java record.
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/xgrimauu/moka-web.git
+git clone --branch v0.4.0 --depth 1 https://github.com/xgrimauu/moka-web.git
 cd moka-web
 moka test examples/echo
 moka run examples/echo
@@ -144,7 +144,7 @@ main = "Main"
 
 # Source dependencies: local directories or pinned Git repositories
 [dependencies]
-moka-web = "github.com/xgrimauu/moka-web@v0.3.0"
+moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
 
 # Test-only source dependencies: excluded from moka run, moka lint, and fat JARs
 [test.dependencies]
@@ -162,6 +162,7 @@ moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
 # Compile-time JSR-269 annotation processors: excluded from runtime classpaths
 [processors]
 "org.mapstruct:mapstruct-processor" = "1.6.3"
+"io.avaje:avaje-jsonb-generator" = "3.17"
 
 # Lint levels: "off", "warn", or "error"
 [lint]
@@ -293,7 +294,7 @@ The build tool is only half the story. Modern Java already has virtual threads, 
 Moka libraries are distributed as pinned Git source packages:
 
 1. [moka-arch](https://github.com/xgrimauu/moka-arch) enforces package, layer, and controller method-return rules including nested response fields in 19 kilobytes of Java 25 source using `java.lang.classfile` with zero external JARs.
-2. [moka-web](https://github.com/xgrimauu/moka-web) provides a zero-dependency HTTP server on `jdk.httpserver` and virtual threads. The built-in JSON codec caches record metadata on first use.
+2. [moka-web](https://github.com/xgrimauu/moka-web) provides an HTTP server on `jdk.httpserver` and virtual threads. Its JSON codec uses [avaje-jsonb](https://avaje.io/jsonb/), whose annotation processor generates record adapters at compile time instead of reflecting at runtime.
 
 Planned features:
 

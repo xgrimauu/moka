@@ -126,7 +126,7 @@ func TestCacheCommitLoadOverwriteAndCorruption(t *testing.T) {
 		t.Fatalf("commit v1: %v", err)
 	}
 
-	loadedMeta, classesDir, ok := loadCacheEntry(entryDir)
+	loadedMeta, classesDir, ok := loadCacheEntry(entryDir, nil)
 	if !ok {
 		t.Fatal("expected cache hit after commit")
 	}
@@ -168,7 +168,7 @@ func TestCacheCommitLoadOverwriteAndCorruption(t *testing.T) {
 	if err := os.WriteFile(metaPath, append(raw[:len(raw)-1], `,"abi":"wrong"}`...), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := loadCacheEntry(entryDir); ok {
+	if _, _, ok := loadCacheEntry(entryDir, nil); ok {
 		t.Fatal("expected cache miss on corrupted ABI")
 	}
 
@@ -176,7 +176,7 @@ func TestCacheCommitLoadOverwriteAndCorruption(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(entryDir, "meta.json"), []byte("{not-json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := loadCacheEntry(entryDir); ok {
+	if _, _, ok := loadCacheEntry(entryDir, nil); ok {
 		t.Fatal("expected cache miss on corrupted meta.json")
 	}
 }

@@ -293,7 +293,7 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 	entryDir := buildCacheEntryDir(cacheDir, buildKey)
 
 	if !effectiveOptions.NoCache {
-		if meta, classesDir, ok := loadCacheEntry(entryDir); ok {
+		if meta, classesDir, ok := loadCacheEntry(entryDir, nil); ok {
 			return CompileResult{
 				BuildKey:    buildKey,
 				ABI:         meta.ABI,
@@ -380,7 +380,7 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 	}
 	var state *IncState
 	if !effectiveOptions.NoCache && (scopeKey != "" || inspectMain) {
-		state, _ = buildFullIncState(buildKey, tempClassesDir, sources)
+		state, _ = buildFullIncState(buildKey, tempClassesDir, sources, len(inputs.ProcessorPath) > 0)
 		if state != nil && inspectMain {
 			meta.ABI = state.classpathABI()
 		}

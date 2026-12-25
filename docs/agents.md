@@ -76,10 +76,13 @@ java = 25
 main = "Main"
 
 [dependencies]
-moka-web = "github.com/xgrimauu/moka-web@v0.3.0"
+moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
 
 [test.dependencies]
 moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
+
+[processors]
+"io.avaje:avaje-jsonb-generator" = "3.17"
 
 [lint]
 unused-import = "error"
@@ -91,18 +94,22 @@ Add `[test.maven]` with `"org.junit.jupiter:junit-jupiter" = "5.11.4"` only when
 
 ## JSON echo service
 
-`ServerConfig.defaults()` includes a JSON codec for records as of `moka-web` v0.3.0. Use a custom `JsonCodec` if you need other types or serialization rules.
+`ServerConfig.defaults()` encodes and decodes JSON with [avaje-jsonb](https://avaje.io/jsonb/) as of `moka-web` v0.4.0. Its annotation processor generates an adapter for every `@Json` record at compile time, and it cannot generate adapters for classes in the default package. Use Moka 0.4.1 or newer. Use a custom `JsonCodec` if you need other serialization rules.
 
 From an existing empty directory:
 
 ```sh
 moka init
-moka add github.com/xgrimauu/moka-web@v0.3.0
+moka add github.com/xgrimauu/moka-web@v0.4.0
+moka add --processor io.avaje:avaje-jsonb-generator:3.17
 ```
 
-Replace the entire generated `src/main/Main.java`. Keep `app()` so the server and tests share the same routes:
+Delete the generated `src/main/Main.java`, create `src/main/echo/Main.java` and set `main = "echo.Main"` in `moka.toml`. Keep `app()` so the server and tests share the same routes:
 
 ```java
+package echo;
+
+import io.avaje.jsonb.Json;
 import java.io.IOException;
 import web.HttpApp;
 import web.MokaServer;
@@ -111,6 +118,7 @@ import web.Routes;
 import web.ServerConfig;
 
 public final class Main {
+    @Json
     public record Message(String text) {}
 
     static HttpApp app() {
@@ -125,9 +133,11 @@ public final class Main {
 }
 ```
 
-Create `src/test/EchoTest.java`. `HttpApp.handle` runs the handler in memory. `Router` only matches routes. Use `withJsonBody` to test decoding. The body of `Response.Json` is still a Java object here.
+Create `src/test/echo/EchoTest.java`. `HttpApp.handle` runs the handler in memory. `Router` only matches routes. Use `withJsonBody` to test decoding. The body of `Response.Json` is still a Java object here.
 
 ```java
+package echo;
+
 import web.Request;
 import web.Response;
 

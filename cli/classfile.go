@@ -129,6 +129,13 @@ type classABIInfo struct {
 	ABIHash        string
 	AnnotationHash string
 	Refs           []string
+	// Constants maps each non-private field with a ConstantValue attribute to its flags, descriptor and value.
+	Constants map[string]string
+	// Hierarchy holds the access flags (as declared, for a nested class), superclass and interfaces:
+	// with Constants, what decides which constant a name such as Sub.N resolves to and who may use it.
+	Hierarchy string
+	// Supers lists the superclass and the interfaces.
+	Supers []string
 }
 
 type constPool struct {
@@ -137,6 +144,7 @@ type constPool struct {
 	stringIdx []uint16
 	consts    []string
 	ntDescIdx []uint16
+	moduleIdx []uint16
 }
 
 func (pool *constPool) utf8At(index uint16) string {
@@ -151,6 +159,13 @@ func (pool *constPool) className(index uint16) string {
 		return ""
 	}
 	return strings.ReplaceAll(pool.utf8At(pool.classIdx[index]), "/", ".")
+}
+
+func (pool *constPool) moduleName(index uint16) string {
+	if int(index) >= len(pool.moduleIdx) {
+		return ""
+	}
+	return pool.utf8At(pool.moduleIdx[index])
 }
 
 func (pool *constPool) constValue(index uint16) string {
@@ -312,7 +327,16 @@ func readClassHeader(reader *byteReader, includeConsts bool) (uint16, constPool,
 			if err := reader.skip(3); err != nil {
 				return 0, constPool{}, err
 			}
-		case 16, 19, 20:
+		case 19: // CONSTANT_Module
+			nameIndex, err := reader.u2()
+			if err != nil {
+				return 0, constPool{}, err
+			}
+			if pool.moduleIdx == nil {
+				pool.moduleIdx = make([]uint16, poolCount)
+			}
+			pool.moduleIdx[i] = nameIndex
+		case 16, 20:
 			if err := reader.skip(2); err != nil {
 				return 0, constPool{}, err
 			}
@@ -322,6 +346,49 @@ func readClassHeader(reader *byteReader, includeConsts bool) (uint16, constPool,
 	}
 
 	return majorVersion, pool, nil
+}
+
+// parseModuleName returns the name of the module a module-info.class declares.
+func parseModuleName(data []byte) (string, error) {
+	reader := byteReader{data: data}
+	_, pool, err := readClassHeader(&reader, false)
+	if err != nil {
+		return "", err
+	}
+	if err := reader.skip(6); err != nil { // access_flags, this_class, super_class
+		return "", err
+	}
+	interfaceCount, err := reader.u2()
+	if err != nil {
+		return "", err
+	}
+	if err := reader.skip(2 * int(interfaceCount)); err != nil {
+		return "", err
+	}
+	for range 2 { // fields, then methods
+		memberCount, err := reader.u2()
+		if err != nil {
+			return "", err
+		}
+		for range memberCount {
+			if err := reader.skip(6); err != nil { // access_flags, name_index, descriptor_index
+				return "", err
+			}
+			if err := forEachAttribute(&reader, &pool, func(string, []byte) {}); err != nil {
+				return "", err
+			}
+		}
+	}
+	var name string
+	err = forEachAttribute(&reader, &pool, func(attrName string, attrBytes []byte) {
+		if attrName == "Module" && len(attrBytes) >= 2 {
+			name = pool.moduleName(binary.BigEndian.Uint16(attrBytes))
+		}
+	})
+	if err == nil && name == "" {
+		err = errors.New("no Module attribute")
+	}
+	return name, err
 }
 
 func forEachAttribute(reader *byteReader, pool *constPool, fn func(name string, attrBytes []byte)) error {
@@ -418,6 +485,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 		return classABIInfo{}, err
 	}
 	var fieldABIs []string
+	var constants map[string]string
 	for i := 0; i < int(fieldCount); i++ {
 		fieldFlags, err := reader.u2()
 		if err != nil {
@@ -467,6 +535,12 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 			// name affects lookup, but its value is still an implementation detail.
 			fieldABIs = append(fieldABIs, "private:"+fieldName)
 			continue
+		}
+		if fieldConstValue != "" {
+			if constants == nil {
+				constants = make(map[string]string)
+			}
+			constants[fieldName] = fmt.Sprintf("%d:%s:%s", fieldFlags, fieldDesc, fieldConstValue)
 		}
 		sort.Strings(fieldAnnotations)
 		fieldABIs = append(fieldABIs, fmt.Sprintf("F:%d:%s:%s:%s:%s:%s", fieldFlags, fieldName, fieldDesc, fieldSignature, fieldConstValue, strings.Join(fieldAnnotations, ",")))
@@ -578,6 +652,7 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 	// Class attributes.
 	var sourceFile, classSignature string
 	var classAnnotations, innerClasses, permittedSubclasses, recordComponents []string
+	declaredFlags := classFlags
 	err = forEachAttribute(&reader, &pool, func(attrName string, attrBytes []byte) {
 		switch attrName {
 		case "SourceFile":
@@ -608,11 +683,14 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 					if innerErr != nil || outerErr != nil || nameErr != nil || flagsErr != nil {
 						break
 					}
+					innerName := pool.className(innerIndex)
+					if innerName == binaryName {
+						declaredFlags = innerFlags
+					}
 					// Include only named, non-private inner classes declared on or equal to this class.
 					if nameIndex == 0 || innerFlags&accPrivate != 0 {
 						continue
 					}
-					innerName := pool.className(innerIndex)
 					outerName := ""
 					if outerIndex != 0 {
 						outerName = pool.className(outerIndex)
@@ -712,6 +790,9 @@ func parseClassABI(data []byte) (classABIInfo, error) {
 		ABIHash:        hex.EncodeToString(abiHasher.Sum(nil)[:16]),
 		AnnotationHash: hex.EncodeToString(annotationHasher.Sum(nil)[:16]),
 		Refs:           refs,
+		Constants:      constants,
+		Hierarchy:      fmt.Sprintf("%d:%s:%s", declaredFlags, superName, strings.Join(interfaces, ",")),
+		Supers:         append(interfaces, superName),
 	}, nil
 }
 
@@ -1094,27 +1175,13 @@ func findMainClasses(classesDir string) ([]MainCandidate, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".class") {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		candidate, isMain, err := readMainCandidate(path)
 		if err != nil {
 			return err
 		}
-		info, err := parseClassFile(data)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
+		if isMain {
+			candidates = append(candidates, candidate)
 		}
-		if info.MainRank == 0 {
-			return nil
-		}
-		simpleName := info.BinaryName
-		if idx := strings.LastIndexByte(simpleName, '.'); idx >= 0 {
-			simpleName = simpleName[idx+1:]
-		}
-		candidates = append(candidates, MainCandidate{
-			ClassName:  info.BinaryName,
-			SimpleName: simpleName,
-			Rank:       info.MainRank,
-			Nested:     strings.Contains(simpleName, "$"),
-		})
 		return nil
 	})
 	if err != nil {
@@ -1123,6 +1190,30 @@ func findMainClasses(classesDir string) ([]MainCandidate, error) {
 
 	sortMainCandidates(candidates)
 	return candidates, nil
+}
+
+func readMainCandidate(path string) (MainCandidate, bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return MainCandidate{}, false, err
+	}
+	info, err := parseClassFile(data)
+	if err != nil {
+		return MainCandidate{}, false, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if info.MainRank == 0 {
+		return MainCandidate{}, false, nil
+	}
+	simpleName := info.BinaryName
+	if idx := strings.LastIndexByte(simpleName, '.'); idx >= 0 {
+		simpleName = simpleName[idx+1:]
+	}
+	return MainCandidate{
+		ClassName:  info.BinaryName,
+		SimpleName: simpleName,
+		Rank:       info.MainRank,
+		Nested:     strings.Contains(simpleName, "$"),
+	}, true, nil
 }
 
 func selectMainClass(candidates []MainCandidate, sourceName, explicitMain string) (string, error) {

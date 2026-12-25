@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -1166,6 +1168,34 @@ func formatMergedProperties[V any](propsMap map[string]V, format func(V) string)
 	return []byte(builder.String())
 }
 
+// readFilesParallel reads paths with up to 8 workers and returns their contents in path order.
+func readFilesParallel(paths []string) ([][]byte, error) {
+	contents := make([][]byte, len(paths))
+	errs := make([]error, len(paths))
+	var next atomic.Int64
+	var waitGroup sync.WaitGroup
+	for range min(8, len(paths)) {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			for {
+				index := int(next.Add(1)) - 1
+				if index >= len(paths) {
+					return
+				}
+				contents[index], errs[index] = os.ReadFile(paths[index])
+			}
+		}()
+	}
+	waitGroup.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return contents, nil
+}
+
 func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []string, mainClass string) error {
 	if err := os.MkdirAll(filepath.Dir(jarPath), 0o755); err != nil {
 		return err
@@ -1234,8 +1264,10 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		return isLineMergedMetadata(name) || isCommaMergedProperties(name) || isPlainMergedProperties(name)
 	}
 
+	// addDir reads the files in parallel, then records them in walk order so the JAR stays deterministic.
 	addDir := func(dir string, isDep bool) error {
-		return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		var names, paths []string
+		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -1250,12 +1282,21 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 			if name == "" || strings.HasSuffix(name, "/") || isIgnoredJarEntry(name, isDep) {
 				return nil
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
+			names = append(names, name)
+			paths = append(paths, path)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		contents, err := readFilesParallel(paths)
+		if err != nil {
+			return err
+		}
+		for i, name := range names {
+			raw := contents[i]
 			if recordMetadata(name, raw) {
-				return nil
+				continue
 			}
 			if strings.HasPrefix(name, "META-INF/versions/") {
 				hasMultiRelease = true
@@ -1263,8 +1304,8 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 			if _, exists := appEntries[name]; !exists {
 				appEntries[name] = raw
 			}
-			return nil
-		})
+		}
+		return nil
 	}
 
 	scanDepJarMetadata := func(path string) error {
