@@ -27,9 +27,9 @@ import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
 public final class MokaWorker {
-    private static final int JAVAC_BUDGET_KB = 2048;
-    private static final int LINT_TASK_KB = 512;
-    private static final Semaphore JAVAC_BUDGET = new Semaphore(JAVAC_BUDGET_KB, true);
+    private static final int JAVAC_SLOTS = 2;
+    private static final long LARGE_LINT_SOURCE_BYTES = 512 * 1024;
+    private static final Semaphore FREE_JAVAC_SLOTS = new Semaphore(JAVAC_SLOTS, true);
     private static final JavaCompiler COMPILER = ToolProvider.getSystemJavaCompiler();
     private static final AtomicLong LAST_ACTIVITY = new AtomicLong(System.nanoTime());
     private static final AtomicBoolean RUNNING = new AtomicBoolean(true);
@@ -226,7 +226,7 @@ public final class MokaWorker {
 
         StringWriter writer = new StringWriter();
         boolean succeeded = false;
-        JAVAC_BUDGET.acquireUninterruptibly(JAVAC_BUDGET_KB);
+        FREE_JAVAC_SLOTS.acquireUninterruptibly(JAVAC_SLOTS);
         try (StandardJavaFileManager fileManager = COMPILER.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
             Iterable<? extends JavaFileObject> compilationUnits = fileManager.getJavaFileObjectsFromStrings(files);
             JavaCompiler.CompilationTask task = COMPILER.getTask(writer, fileManager, null, options, null, compilationUnits);
@@ -236,7 +236,7 @@ public final class MokaWorker {
                 writer.write(compileException.getMessage() != null ? compileException.getMessage() : compileException.toString());
             }
         } finally {
-            JAVAC_BUDGET.release(JAVAC_BUDGET_KB);
+            FREE_JAVAC_SLOTS.release(JAVAC_SLOTS);
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -277,10 +277,15 @@ public final class MokaWorker {
         List<String> rules = decodeRange(parts, rulesIndex + 1, filesIndex);
         List<String> files = decodeRange(parts, filesIndex, parts.length);
 
-        int sharedKb = (int) Math.min(JAVAC_BUDGET_KB, LINT_TASK_KB + sourceBytes(files) / 1024);
-        LintRunner.Result result = lintWithin(sharedKb, options, rules, files);
-        if (sharedKb < JAVAC_BUDGET_KB && ranOutOfMemory(result)) {
-            result = lintWithin(JAVAC_BUDGET_KB, options, rules, files);
+        int slots = sourceBytes(files) > LARGE_LINT_SOURCE_BYTES ? JAVAC_SLOTS : 1;
+        LintRunner.Result result;
+        try {
+            result = lintWithin(slots, options, rules, files);
+        } catch (OutOfMemoryError sharedHeapExhausted) {
+            if (slots == JAVAC_SLOTS) {
+                throw sharedHeapExhausted;
+            }
+            result = lintWithin(JAVAC_SLOTS, options, rules, files);
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -288,12 +293,12 @@ public final class MokaWorker {
         return status + " " + elapsedMs + " " + encode(LintDiagnostic.toJsonArray(result.diagnostics()));
     }
 
-    private static LintRunner.Result lintWithin(int budgetKb, List<String> options, List<String> rules, List<String> files) {
-        JAVAC_BUDGET.acquireUninterruptibly(budgetKb);
+    private static LintRunner.Result lintWithin(int slots, List<String> options, List<String> rules, List<String> files) {
+        FREE_JAVAC_SLOTS.acquireUninterruptibly(slots);
         try {
             return LintRunner.run(COMPILER, options, rules, files);
         } finally {
-            JAVAC_BUDGET.release(budgetKb);
+            FREE_JAVAC_SLOTS.release(slots);
         }
     }
 
@@ -303,15 +308,6 @@ public final class MokaWorker {
             total += new File(file).length();
         }
         return total;
-    }
-
-    private static boolean ranOutOfMemory(LintRunner.Result result) {
-        for (LintDiagnostic diagnostic : result.diagnostics()) {
-            if (diagnostic.message().contains("OutOfMemoryError")) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static List<String> decodeRange(String[] parts, int from, int to) {

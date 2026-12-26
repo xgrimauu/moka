@@ -66,6 +66,11 @@ public final class LintRunner {
                 }
             }
         } catch (IOException | RuntimeException exception) {
+            for (Throwable cause = exception.getCause(); cause != null; cause = cause.getCause()) {
+                if (cause instanceof OutOfMemoryError outOfMemory) {
+                    throw outOfMemory;
+                }
+            }
             compileError = true;
             String message = exception.getMessage() != null && !exception.getMessage().isBlank() ? exception.getMessage() : exception.toString();
             diagnostics.add(new LintDiagnostic("", 0, 0, "error", "compile", message));
