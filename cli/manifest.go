@@ -33,6 +33,7 @@ type Manifest struct {
 	Name         string            `toml:"name,omitempty"`
 	Java         int               `toml:"java,omitempty"`
 	Main         string            `toml:"main,omitempty"`
+	NativeAccess bool              `toml:"native-access,omitempty"`
 	Dependencies map[string]string `toml:"dependencies,omitempty"`
 	Maven        map[string]string `toml:"maven,omitempty"`
 	Processors   map[string]string `toml:"processors,omitempty"`

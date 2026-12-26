@@ -70,10 +70,13 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	_, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, projectDir, &compileOptions, nil)
+	manifest, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, projectDir, &compileOptions, nil)
 	if err != nil {
 		printCompileError(stderr, "test", err)
 		return 1
+	}
+	if manifest != nil && manifest.NativeAccess {
+		jvmArgs = append(jvmArgs, enableNativeAccessArg)
 	}
 
 	mainSources, label, hasMain, err := collectMainSourcesIfPresent(projectDir)

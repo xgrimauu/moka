@@ -173,6 +173,8 @@ rawtypes = "warn"
 
 Every remote dependency is pinned by commit or URL and SHA-256 in `moka.lock`. `moka` scans dependency bytecode for `java.lang.reflect` and reports it in `moka deps` so hidden reflection stays visible.
 
+`native-access = true` is off by default. It starts `moka run` and `moka test` with `--enable-native-access=ALL-UNNAMED` and writes `Enable-Native-Access: ALL-UNNAMED` into the manifest of the JAR `moka build` writes, so `java -jar` needs no flag either. Set it when a dependency such as `org.xerial:sqlite-jdbc` loads native code and the JDK prints `WARNING: A restricted method`. It applies only to the project you run, test or build, never through a dependency's `moka.toml`.
+
 ## How it stays fast
 
 - Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. Only setup runs `javac -version`.
