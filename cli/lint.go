@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -130,7 +131,12 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 
 	xlintFlag := buildXLintFlag(manifest)
 	activeRules := activeWorkerLintRules(manifest)
-	usedWorker := !options.NoDaemon
+	var socketPath string
+	if !options.NoDaemon {
+		socketPath, _ = ensureDaemonRunning(jdk, cacheDir)
+	}
+	usedWorker := socketPath != ""
+	var stdioMutex sync.Mutex
 	var stdioWorker *StdioWorker
 	defer func() {
 		if stdioWorker != nil {
@@ -158,27 +164,28 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 		}
 		javacOptions := buildJavacOptions(outDir, classpath, processorPaths, generatedDir, compileOptions.Release, options.EnablePreview, xlintFlag)
 
+		request := encodeLintRequest(javacOptions, activeRules, files)
 		var response workerResponse
-		if usedWorker {
-			daemonResponse, err := sendDaemonRequest(jdk, cacheDir, encodeLintRequest(javacOptions, activeRules, files))
-			if err == nil {
-				response = daemonResponse
-			} else {
-				var unavailableErr daemonUnavailableError
-				if !errors.As(err, &unavailableErr) {
+		answered := false
+		if socketPath != "" {
+			if responseLine, err := sendWorkerLine(socketPath, request, 60*time.Second); err == nil {
+				if response, err = decodeCompileResponse(responseLine); err != nil {
 					return nil, err
 				}
-				usedWorker = false
+				answered = true
 			}
 		}
-		if !usedWorker {
+		if !answered {
+			stdioMutex.Lock()
+			defer stdioMutex.Unlock()
+			usedWorker = false
 			var err error
 			if stdioWorker == nil {
 				if stdioWorker, err = startStdioWorker(jdk, cacheDir); err != nil {
 					return nil, err
 				}
 			}
-			if response, err = stdioWorker.sendRequest(encodeLintRequest(javacOptions, activeRules, files)); err != nil {
+			if response, err = stdioWorker.sendRequest(request); err != nil {
 				return nil, err
 			}
 		}
@@ -199,48 +206,57 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	isCompileError := func(diagnostic LintDiagnostic) bool {
 		return diagnostic.Rule == "compile" && diagnostic.Severity == "error"
 	}
-	var diagnostics []LintDiagnostic
-	mainCompiles := true
-	if len(mainFiles) > 0 {
-		var err error
-		if diagnostics, err = lintFiles(deps.Classpaths(), mainFiles); err != nil {
-			return LintResult{}, err
-		}
-		mainCompiles = !slices.ContainsFunc(diagnostics, isCompileError)
-	}
 	testFiles := sourcePaths(testSources)
+	fileCount := len(mainFiles) + len(testFiles)
 	var testClasspath []string
-	if len(testFiles) > 0 && mainCompiles && len(mainSources) > 0 {
+	var mainCompileErr *CompileError
+	onlyCompileErrors := false
+	if len(testFiles) > 0 && len(mainSources) > 0 {
 		mainResult, err := compileSourcesWithInputs(jdk, cacheDir, mainLabel, mainSources, compileOptions, deps.BuildInputs(), true)
-		if err != nil {
-			var compileErr *CompileError
-			if !errors.As(err, &compileErr) || len(mainFiles) > 0 {
-				return LintResult{}, err
+		if errors.As(err, &mainCompileErr) {
+			if len(mainFiles) == 0 {
+				mainFiles = sourcePaths(mainSources)
+				targetFileAbs = ""
+				onlyCompileErrors = true
 			}
-			mainDiagnostics, lintErr := lintFiles(deps.Classpaths(), sourcePaths(mainSources))
-			if lintErr != nil {
-				return LintResult{}, lintErr
-			}
-			diagnostics = slices.DeleteFunc(mainDiagnostics, func(diagnostic LintDiagnostic) bool {
-				return !isCompileError(diagnostic)
-			})
-			if len(diagnostics) == 0 {
-				return LintResult{}, err
-			}
-			mainCompiles = false
-			targetFileAbs = ""
+			testFiles = nil
+		} else if err != nil {
+			return LintResult{}, err
+		} else {
+			testClasspath = append(testClasspath, mainResult.ClassesDir)
 		}
-		testClasspath = append(testClasspath, mainResult.ClassesDir)
 	}
-	if len(testFiles) > 0 && mainCompiles {
+
+	var passes sync.WaitGroup
+	var testDiagnostics []LintDiagnostic
+	var testErr error
+	if len(testFiles) > 0 {
 		testClasspath = append(testClasspath, deps.TestClasspaths()...)
 		testClasspath = append(testClasspath, deps.Classpaths()...)
-		testDiagnostics, err := lintFiles(testClasspath, testFiles)
-		if err != nil {
-			return LintResult{}, err
-		}
-		diagnostics = append(diagnostics, testDiagnostics...)
+		passes.Add(1)
+		go func() {
+			defer passes.Done()
+			testDiagnostics, testErr = lintFiles(testClasspath, testFiles)
+		}()
 	}
+	var diagnostics []LintDiagnostic
+	var mainErr error
+	if len(mainFiles) > 0 {
+		diagnostics, mainErr = lintFiles(deps.Classpaths(), mainFiles)
+	}
+	passes.Wait()
+	if err := errors.Join(mainErr, testErr); err != nil {
+		return LintResult{}, err
+	}
+	if onlyCompileErrors {
+		diagnostics = slices.DeleteFunc(diagnostics, func(diagnostic LintDiagnostic) bool {
+			return !isCompileError(diagnostic)
+		})
+	}
+	if mainCompileErr != nil && !slices.ContainsFunc(diagnostics, isCompileError) {
+		return LintResult{}, mainCompileErr
+	}
+	diagnostics = append(diagnostics, testDiagnostics...)
 
 	if targetFileAbs != "" {
 		diagnostics = filterDiagnosticsForFile(diagnostics, targetFileAbs)
@@ -262,7 +278,7 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	return LintResult{
 		Diagnostics: diagnostics,
 		Manifest:    manifest,
-		FileCount:   len(mainFiles) + len(testFiles),
+		FileCount:   fileCount,
 		UsedWorker:  usedWorker,
 		Duration:    time.Since(start),
 	}, nil

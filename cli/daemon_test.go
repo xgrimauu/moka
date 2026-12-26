@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -156,5 +157,57 @@ func TestSocketDaemonEndToEndWhenAllowed(t *testing.T) {
 	stopped, err := stopDaemon(jdk, cacheDir)
 	if err != nil || !stopped {
 		t.Fatalf("stopDaemon: stopped=%v err=%v", stopped, err)
+	}
+}
+
+func TestSocketDaemonAnswersOverlappingLintAndCompile(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := probeUnixSockets(cacheDir); err != nil {
+		t.Skipf("skipping Unix socket daemon test in restricted environment: %v", err)
+	}
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatalf("detectJDK: %v", err)
+	}
+	defer stopDaemon(jdk, cacheDir)
+
+	workDir := t.TempDir()
+	rawSource := writeJavaFile(t, workDir, "Raw.java", "import java.util.List;\npublic class Raw { List raw; }\n")
+	cleanSource := writeJavaFile(t, workDir, "Clean.java", "public class Clean { int value; }\n")
+	lintOptions := []string{"-encoding", "UTF-8", "-Xlint:all", "-proc:none"}
+
+	const rounds = 8
+	failures := make(chan string, rounds*3)
+	var requests sync.WaitGroup
+	send := func(name, request string, check func(workerResponse) bool) {
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			response, err := sendDaemonRequest(jdk, cacheDir, request)
+			if err != nil || !check(response) {
+				failures <- fmt.Sprintf("%s: ok=%v err=%v diagnostics=%s", name, response.OK, err, response.Diagnostics)
+			}
+		}()
+	}
+	for round := 0; round < rounds; round++ {
+		outputDir := filepath.Join(workDir, fmt.Sprintf("out-%d", round))
+		if err := os.MkdirAll(outputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		send("lint Raw.java", encodeLintRequest(lintOptions, nil, []string{rawSource}), func(response workerResponse) bool {
+			return response.OK && strings.Count(response.Diagnostics, `"rule":"rawtypes"`) == 1
+		})
+		send("lint Clean.java", encodeLintRequest(lintOptions, nil, []string{cleanSource}), func(response workerResponse) bool {
+			return response.OK && response.Diagnostics == "[]"
+		})
+		send("compile Clean.java", encodeCompileRequest([]string{"-d", outputDir, "-encoding", "UTF-8"}, []string{cleanSource}), func(response workerResponse) bool {
+			_, statErr := os.Stat(filepath.Join(outputDir, "Clean.class"))
+			return response.OK && statErr == nil
+		})
+	}
+	requests.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
 	}
 }
