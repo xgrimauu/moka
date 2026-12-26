@@ -1455,7 +1455,7 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 		manifest.WriteString(formatManifestAttr("Main-Class", mainClass))
 	}
 	if nativeAccess {
-		manifest.WriteString("Enable-Native-Access: ALL-UNNAMED\r\n")
+		manifest.WriteString(formatManifestAttr("Enable-Native-Access", "ALL-UNNAMED"))
 	}
 	manifest.WriteString("\r\n")
 	if err := writeStoredFile("META-INF/MANIFEST.MF", []byte(manifest.String())); err != nil {

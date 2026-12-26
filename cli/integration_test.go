@@ -1572,8 +1572,8 @@ class MainTest {
 		if code != 0 {
 			t.Fatalf("moka build: code=%d err=%q", code, stderr)
 		}
-		if enabled && !strings.Contains(stderr, "(cached") {
-			t.Fatalf("expected a fully cached build after toggling native-access, got %q", stderr)
+		if !strings.Contains(stderr, "(cached") {
+			t.Fatalf("expected a fully cached build, got %q", stderr)
 		}
 		entries, _ := readZipEntries(t, filepath.Join(appDir, "app.jar"))
 		if strings.Contains(string(entries["META-INF/MANIFEST.MF"]), nativeAccessAttr) != enabled {
@@ -1589,6 +1589,8 @@ class MainTest {
 	assertNativeAccess(false)
 	writeJavaFile(t, appDir, "moka.toml", "native-access = true\n"+appManifest)
 	assertNativeAccess(true)
+	writeJavaFile(t, appDir, "moka.toml", appManifest)
+	assertNativeAccess(false)
 
 	writeJavaFile(t, appDir, "moka.toml", "native-access = \"yes\"\n"+appManifest)
 	code, _, stderr := execCLI(t, cacheDir, "", "run")

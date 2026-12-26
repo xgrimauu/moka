@@ -142,9 +142,6 @@ name = "orders-api"
 java = 25
 main = "Main"
 
-# Let JNI and FFM dependencies load native code without JDK warnings
-native-access = true
-
 # Source dependencies: local directories or pinned Git repositories
 [dependencies]
 moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
