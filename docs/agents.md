@@ -92,6 +92,8 @@ rawtypes = "error"
 
 Add `[test.maven]` with `"org.junit.jupiter:junit-jupiter" = "5.11.4"` only when migrating an existing JUnit 5 suite or when you genuinely need JUnit features like `@ParameterizedTest` or existing JUnit extensions.
 
+Add `native-access = true` next to `main` only when a dependency loads native code, such as `org.xerial:sqlite-jdbc`, and `moka run` prints `WARNING: A restricted method`. `moka run` and `moka test` then pass `--enable-native-access=ALL-UNNAMED`, and `moka build` writes `Enable-Native-Access: ALL-UNNAMED` into the JAR manifest. Do not pass `--jvm-arg --enable-native-access=ALL-UNNAMED` by hand. The key applies only to the project you run, test or build, never through a dependency's `moka.toml`.
+
 ## JSON echo service
 
 `ServerConfig.defaults()` encodes and decodes JSON with [avaje-jsonb](https://avaje.io/jsonb/) as of `moka-web` v0.4.0. Its annotation processor generates an adapter for every `@Json` record at compile time, and it cannot generate adapters for classes in the default package. Use Moka 0.4.1 or newer. Use a custom `JsonCodec` if you need other serialization rules.

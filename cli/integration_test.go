@@ -1515,3 +1515,84 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 		t.Fatalf("expected stopped status after moka daemon stop, got %q", stdout)
 	}
 }
+
+func TestIntegrationNativeAccess(t *testing.T) {
+	cacheDir := t.TempDir()
+	root := t.TempDir()
+
+	writeJavaFile(t, root, "nativelib/moka.toml", "name = \"nativelib\"\njava = 25\nnative-access = true\n")
+	writeJavaFile(t, root, "nativelib/src/main/nativelib/Native.java", `package nativelib;
+
+public final class Native {
+    public static String probe() {
+        try {
+            System.loadLibrary("moka-no-such-library");
+            return "loaded";
+        } catch (UnsatisfiedLinkError e) {
+            return "not-loaded";
+        }
+    }
+}
+`)
+
+	appDir := filepath.Join(root, "app")
+	writeJavaFile(t, appDir, "src/main/app/Main.java", `package app;
+
+public final class Main {
+    public static void main(String[] args) {
+        System.out.println(nativelib.Native.probe());
+    }
+}
+`)
+	writeJavaFile(t, appDir, "src/test/app/MainTest.java", `package app;
+
+class MainTest {
+    void testProbe() {
+        assert nativelib.Native.probe().equals("not-loaded");
+    }
+}
+`)
+	chdirTemp(t, appDir)
+
+	const restrictedWarning = "WARNING: A restricted method"
+	const nativeAccessAttr = "Enable-Native-Access: ALL-UNNAMED\r\n"
+	appManifest := "name = \"app\"\njava = 25\nmain = \"app.Main\"\n\n[dependencies]\nnativelib = \"../nativelib\"\n"
+
+	assertNativeAccess := func(enabled bool) {
+		t.Helper()
+		code, stdout, stderr := execCLI(t, cacheDir, "", "run")
+		if code != 0 || strings.TrimSpace(stdout) != "not-loaded" || strings.Contains(stderr, restrictedWarning) == enabled {
+			t.Fatalf("moka run with native access %v: code=%d out=%q err=%q", enabled, code, stdout, stderr)
+		}
+		code, stdout, stderr = execCLI(t, cacheDir, "", "test")
+		if code != 0 || !strings.Contains(stdout, "1 passed") || strings.Contains(stderr, restrictedWarning) == enabled {
+			t.Fatalf("moka test with native access %v: code=%d out=%q err=%q", enabled, code, stdout, stderr)
+		}
+		code, _, stderr = execCLI(t, cacheDir, "", "build", "--timing", "-o", "app.jar")
+		if code != 0 {
+			t.Fatalf("moka build: code=%d err=%q", code, stderr)
+		}
+		if enabled && !strings.Contains(stderr, "(cached") {
+			t.Fatalf("expected a fully cached build after toggling native-access, got %q", stderr)
+		}
+		entries, _ := readZipEntries(t, filepath.Join(appDir, "app.jar"))
+		if strings.Contains(string(entries["META-INF/MANIFEST.MF"]), nativeAccessAttr) != enabled {
+			t.Fatalf("MANIFEST.MF with native access %v:\n%s", enabled, entries["META-INF/MANIFEST.MF"])
+		}
+		code, stdout, stderr = execCLI(t, cacheDir, "", "run", "app.jar")
+		if code != 0 || strings.TrimSpace(stdout) != "not-loaded" || strings.Contains(stderr, restrictedWarning) == enabled {
+			t.Fatalf("moka run app.jar with native access %v: code=%d out=%q err=%q", enabled, code, stdout, stderr)
+		}
+	}
+
+	writeJavaFile(t, appDir, "moka.toml", appManifest)
+	assertNativeAccess(false)
+	writeJavaFile(t, appDir, "moka.toml", "native-access = true\n"+appManifest)
+	assertNativeAccess(true)
+
+	writeJavaFile(t, appDir, "moka.toml", "native-access = \"yes\"\n"+appManifest)
+	code, _, stderr := execCLI(t, cacheDir, "", "run")
+	if code != 1 || !strings.Contains(stderr, `native-access = "yes"`) || !strings.Contains(stderr, "of type bool") {
+		t.Fatalf("expected native-access = \"yes\" to be rejected, got code=%d err=%q", code, stderr)
+	}
+}
