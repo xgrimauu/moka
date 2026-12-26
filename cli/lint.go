@@ -208,11 +208,12 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	}
 	testFiles := sourcePaths(testSources)
 	fileCount := len(mainFiles) + len(testFiles)
-	var testClasspath []string
+	var mainResult CompileResult
 	var mainCompileErr *CompileError
 	onlyCompileErrors := false
 	if len(testFiles) > 0 && len(mainSources) > 0 {
-		mainResult, err := compileSourcesWithInputs(jdk, cacheDir, mainLabel, mainSources, compileOptions, deps.BuildInputs(), true)
+		var err error
+		mainResult, err = compileSourcesWithInputs(jdk, cacheDir, mainLabel, mainSources, compileOptions, deps.BuildInputs(), true)
 		if errors.As(err, &mainCompileErr) {
 			if len(mainFiles) == 0 {
 				mainFiles = sourcePaths(mainSources)
@@ -222,8 +223,6 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 			testFiles = nil
 		} else if err != nil {
 			return LintResult{}, err
-		} else {
-			testClasspath = append(testClasspath, mainResult.ClassesDir)
 		}
 	}
 
@@ -231,8 +230,7 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	var testDiagnostics []LintDiagnostic
 	var testErr error
 	if len(testFiles) > 0 {
-		testClasspath = append(testClasspath, deps.TestClasspaths()...)
-		testClasspath = append(testClasspath, deps.Classpaths()...)
+		testClasspath := testBuildInputs(deps, len(mainSources) > 0, mainResult.ClassesDir, mainResult.BuildKey).Classpath
 		passes.Add(1)
 		go func() {
 			defer passes.Done()

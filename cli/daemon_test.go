@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -209,5 +210,53 @@ func TestSocketDaemonAnswersOverlappingLintAndCompile(t *testing.T) {
 	close(failures)
 	for failure := range failures {
 		t.Error(failure)
+	}
+}
+
+func TestConcurrentRequestsFromOneProcessStartOneWorker(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := probeUnixSockets(cacheDir); err != nil {
+		t.Skipf("skipping Unix socket daemon test in restricted environment: %v", err)
+	}
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatalf("detectJDK: %v", err)
+	}
+	defer stopDaemon(jdk, cacheDir)
+
+	const callers = 48
+	const probesPerCaller = 16
+	failures := make(chan string, callers*(probesPerCaller+1))
+	start := make(chan struct{})
+	var calls sync.WaitGroup
+	for caller := 0; caller < callers; caller++ {
+		calls.Add(2)
+		go func() {
+			defer calls.Done()
+			<-start
+			for probe := 0; probe < probesPerCaller; probe++ {
+				if err := probeUnixSockets(cacheDir); err != nil {
+					failures <- fmt.Sprintf("probe: %v", err)
+				}
+			}
+		}()
+		go func() {
+			defer calls.Done()
+			<-start
+			if _, err := ensureDaemonRunning(jdk, cacheDir); err != nil {
+				failures <- fmt.Sprintf("ensureDaemonRunning: %v", err)
+			}
+		}()
+	}
+	close(start)
+	calls.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
+	}
+
+	workers, _ := exec.Command("pgrep", "-f", workerSocketPath(cacheDir, jdk)).Output()
+	if count := len(strings.Fields(string(workers))); count != 1 {
+		t.Fatalf("expected exactly one worker for the cache, found %d", count)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -199,10 +200,13 @@ func daemonIdleSeconds() int {
 	return 300
 }
 
+var probeSequence atomic.Uint64
+
 func probeUnixSockets(cacheDir string) error {
-	probePath := filepath.Join(cacheDir, fmt.Sprintf("probe-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
+	probeName := fmt.Sprintf("probe-%d-%d.sock", os.Getpid(), probeSequence.Add(1))
+	probePath := filepath.Join(cacheDir, probeName)
 	if len(probePath) > 95 {
-		probePath = filepath.Join("/tmp", fmt.Sprintf("moka-probe-%d-%d.sock", os.Getpid(), time.Now().UnixNano()))
+		probePath = filepath.Join("/tmp", "moka-"+probeName)
 	}
 	_ = os.Remove(probePath)
 	listener, err := net.Listen("unix", probePath)
