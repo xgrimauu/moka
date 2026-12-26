@@ -29,6 +29,8 @@ var mokaVersion = "0.5.0-dev"
 
 const requiredJDK = 25
 
+const enableNativeAccessArg = "--enable-native-access=ALL-UNNAMED"
+
 type stringSliceFlag []string
 
 func (values *stringSliceFlag) String() string { return strings.Join(*values, " ") }
@@ -329,10 +331,13 @@ func cmdRun(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return exitCode
 	}
 
-	_, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, targetPath, &options, &explicitMain)
+	manifest, deps, depsDuration, err := loadProjectDeps(jdk, cacheDir, targetPath, &options, &explicitMain)
 	if err != nil {
 		printCompileError(stderr, "run", err)
 		return 1
+	}
+	if manifest != nil && manifest.NativeAccess {
+		javaArgs = append(javaArgs, enableNativeAccessArg)
 	}
 
 	compileResult, err := compileTargetWithInputs(jdk, cacheDir, targetPath, options, deps.BuildInputs())
@@ -448,7 +453,7 @@ func cmdBuild(args []string, stdout, stderr io.Writer) int {
 				mainClass = detected
 			}
 		}
-		if err := writeFatJar(outputPath, compileResult.ClassesDir, mainResourcesDir, deps.Classpaths(), mainClass); err != nil {
+		if err := writeFatJar(outputPath, compileResult.ClassesDir, mainResourcesDir, deps.Classpaths(), mainClass, manifest != nil && manifest.NativeAccess); err != nil {
 			fmt.Fprintf(stderr, "moka build: write jar %s: %v\n", outputPath, err)
 			return 1
 		}
@@ -1198,7 +1203,7 @@ func readFilesParallel(paths []string) ([][]byte, error) {
 	return contents, nil
 }
 
-func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []string, mainClass string) error {
+func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []string, mainClass string, nativeAccess bool) error {
 	if err := os.MkdirAll(filepath.Dir(jarPath), 0o755); err != nil {
 		return err
 	}
@@ -1455,6 +1460,9 @@ func writeFatJar(jarPath, classesDir, resourcesDir string, depClasspaths []strin
 	}
 	if mainClass != "" {
 		manifest.WriteString(formatManifestAttr("Main-Class", mainClass))
+	}
+	if nativeAccess {
+		manifest.WriteString(formatManifestAttr("Enable-Native-Access", "ALL-UNNAMED"))
 	}
 	manifest.WriteString("\r\n")
 	if err := writeStoredFile("META-INF/MANIFEST.MF", []byte(manifest.String())); err != nil {
