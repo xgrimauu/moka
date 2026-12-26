@@ -187,7 +187,7 @@ moka test --json --timing
 # Build the final executable fat JAR
 moka build --timing
 
-# Recompile this project from scratch without touching other projects
+# Recompile this project from scratch
 moka test --no-cache --json
 ```
 
