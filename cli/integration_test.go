@@ -1564,7 +1564,7 @@ class MainTest {
 		t.Fatalf("expected clean lint for a test using [test.dependencies], code=%d out=%q err=%q", code, stdout, stderr)
 	}
 
-	brokenTest := writeJavaFile(t, appDir, "src/test/BrokenTest.java", `import java.util.*;
+	writeJavaFile(t, appDir, "src/test/BrokenTest.java", `import java.util.*;
 import java.io.File;
 
 class BrokenTest {
@@ -1592,6 +1592,9 @@ class BrokenTest {
 			t.Fatalf("finding %d: expected prefix %q, got:\n%s", i, want, stdout)
 		}
 	}
+	if noDaemonCode, noDaemonOut, noDaemonErr := execCLI(t, cacheDir, "", "lint", "--strict", "--no-daemon"); noDaemonCode != 1 || noDaemonOut != stdout {
+		t.Fatalf("expected --no-daemon to report the same findings, code=%d out=%q err=%q", noDaemonCode, noDaemonOut, noDaemonErr)
+	}
 	if err := os.WriteFile(mainFile, []byte(cleanMain), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1618,13 +1621,33 @@ class BrokenTest {
 	if code != 1 || strings.Count(stdout, "src/test/BrokenTest.java:") != 4 || strings.Count(stdout, "\n") != 4 {
 		t.Fatalf("expected the 4 BrokenTest findings from a positional test file, code=%d out=%q err=%q", code, stdout, stderr)
 	}
-	if err := os.Remove(brokenTest); err != nil {
-		t.Fatal(err)
-	}
 
 	writeJavaFile(t, appDir, "src/main/app/BadKit.java", "package app;\n\nimport testkit.Fixtures;\n\npublic class BadKit { String token = Fixtures.token(); }\n")
 	code, stdout, stderr = execCLI(t, cacheDir, "", "lint")
 	if code != 1 || !strings.Contains(stdout, "src/main/app/BadKit.java:3") || !strings.Contains(stdout, "[compile]") || strings.Contains(stdout, "src/test/") {
-		t.Fatalf("expected src/main importing a test-only dependency to fail lint, code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("expected only the src/main error when src/main imports a test-only dependency, code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "--json", "--file", "src/test/app/MainTest.java")
+	findings = nil
+	if err := json.Unmarshal([]byte(stdout), &findings); err != nil {
+		t.Fatalf("decode --file lint json while src/main does not compile: %v\nout=%q err=%q", err, stdout, stderr)
+	}
+	if code != 1 || len(findings) == 0 {
+		t.Fatalf("expected the src/main compile errors for a test file, code=%d out=%s err=%q", code, stdout, stderr)
+	}
+	for _, finding := range findings {
+		if finding.File != "src/main/app/BadKit.java" || finding.Rule != "compile" {
+			t.Fatalf("expected only src/main/app/BadKit.java compile errors, got %+v", findings)
+		}
+	}
+
+	for _, path := range []string{"src/main", "src/test/app"} {
+		if err := os.RemoveAll(filepath.Join(appDir, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint")
+	if code != 1 || strings.Count(stdout, "src/test/BrokenTest.java:") != 4 || strings.Count(stdout, "\n") != 4 {
+		t.Fatalf("expected the 4 BrokenTest findings in a project with only src/test, code=%d out=%q err=%q", code, stdout, stderr)
 	}
 }

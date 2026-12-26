@@ -328,15 +328,6 @@ func sendDaemonRequest(jdk JDK, cacheDir, request string) (workerResponse, error
 	return decodeCompileResponse(responseLine)
 }
 
-func lintViaStdio(jdk JDK, cacheDir string, options, rules, files []string) (workerResponse, error) {
-	worker, err := startStdioWorker(jdk, cacheDir)
-	if err != nil {
-		return workerResponse{}, err
-	}
-	defer worker.Close()
-	return worker.sendRequest(encodeLintRequest(options, rules, files))
-}
-
 func readSavedDaemonPID(cacheDir string, jdk JDK) int {
 	raw, err := os.ReadFile(workerInfoPath(cacheDir, jdk))
 	if err != nil {
