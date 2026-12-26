@@ -1515,3 +1515,116 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 		t.Fatalf("expected stopped status after moka daemon stop, got %q", stdout)
 	}
 }
+
+func TestIntegrationLintChecksTestSources(t *testing.T) {
+	cacheDir := t.TempDir()
+	root := t.TempDir()
+	writeJavaFile(t, root, "testkit/moka.toml", "name = \"testkit\"\njava = 21\n")
+	writeJavaFile(t, root, "testkit/src/main/testkit/Fixtures.java", `package testkit;
+
+public final class Fixtures {
+    public static String token() { return "fixture-ok"; }
+}
+`)
+
+	appDir := filepath.Join(root, "app")
+	writeJavaFile(t, appDir, "moka.toml", `org = "com.example"
+name = "app"
+java = 21
+main = "app.Main"
+
+[test.dependencies]
+testkit = "../testkit"
+
+[lint]
+unused-import = "error"
+wildcard-import = "error"
+rawtypes = "error"
+`)
+	cleanMain := `package app;
+
+public class Main {
+    public static String greet() { return "hello"; }
+    public static void main(String[] args) { System.out.println(greet()); }
+}
+`
+	mainFile := writeJavaFile(t, appDir, "src/main/app/Main.java", cleanMain)
+	writeJavaFile(t, appDir, "src/test/app/MainTest.java", `package app;
+
+import testkit.Fixtures;
+
+class MainTest {
+    void testGreet() { assert (Main.greet() + Fixtures.token()).equals("hellofixture-ok"); }
+}
+`)
+	chdirTemp(t, appDir)
+
+	code, stdout, stderr := execCLI(t, cacheDir, "", "lint", "--strict")
+	if code != 0 || stdout != "" {
+		t.Fatalf("expected clean lint for a test using [test.dependencies], code=%d out=%q err=%q", code, stdout, stderr)
+	}
+
+	brokenTest := writeJavaFile(t, appDir, "src/test/BrokenTest.java", `import java.util.*;
+import java.io.File;
+
+class BrokenTest {
+    void testX() { int x = "a"; List raw = null; }
+}
+`)
+	writeJavaFile(t, appDir, "src/main/app/Main.java", strings.Replace(cleanMain, "public static String greet", "static java.util.List raw;\n    public static String greet", 1))
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "--strict")
+	if code != 1 {
+		t.Fatalf("expected exit 1 for broken test sources, code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	wantLines := []string{
+		"src/main/app/Main.java:4:21 error [rawtypes]",
+		"src/test/BrokenTest.java:1:1 error [wildcard-import]",
+		"src/test/BrokenTest.java:2:1 error [unused-import]",
+		"src/test/BrokenTest.java:5:28 error [compile]",
+		"src/test/BrokenTest.java:5:33 error [rawtypes]",
+	}
+	gotLines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(gotLines) != len(wantLines) {
+		t.Fatalf("expected %d findings, got:\n%s", len(wantLines), stdout)
+	}
+	for i, want := range wantLines {
+		if !strings.HasPrefix(gotLines[i], want) {
+			t.Fatalf("finding %d: expected prefix %q, got:\n%s", i, want, stdout)
+		}
+	}
+	if err := os.WriteFile(mainFile, []byte(cleanMain), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "--strict", "--json")
+	var findings []LintDiagnostic
+	if err := json.Unmarshal([]byte(stdout), &findings); err != nil {
+		t.Fatalf("decode lint json: %v\n%s", err, stdout)
+	}
+	if code != 1 || len(findings) != 4 {
+		t.Fatalf("expected exit 1 and 4 JSON findings, code=%d out=%s err=%q", code, stdout, stderr)
+	}
+	for _, finding := range findings {
+		if finding.File != "src/test/BrokenTest.java" {
+			t.Fatalf("expected findings in src/test/BrokenTest.java only, got %+v", findings)
+		}
+	}
+
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "--file", "src/test/app/MainTest.java")
+	if code != 0 || stdout != "" {
+		t.Fatalf("expected clean --file lint on a clean test, code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint", "src/test/BrokenTest.java")
+	if code != 1 || strings.Count(stdout, "src/test/BrokenTest.java:") != 4 || strings.Count(stdout, "\n") != 4 {
+		t.Fatalf("expected the 4 BrokenTest findings from a positional test file, code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	if err := os.Remove(brokenTest); err != nil {
+		t.Fatal(err)
+	}
+
+	writeJavaFile(t, appDir, "src/main/app/BadKit.java", "package app;\n\nimport testkit.Fixtures;\n\npublic class BadKit { String token = Fixtures.token(); }\n")
+	code, stdout, stderr = execCLI(t, cacheDir, "", "lint")
+	if code != 1 || !strings.Contains(stdout, "src/main/app/BadKit.java:3") || !strings.Contains(stdout, "[compile]") || strings.Contains(stdout, "src/test/") {
+		t.Fatalf("expected src/main importing a test-only dependency to fail lint, code=%d out=%q err=%q", code, stdout, stderr)
+	}
+}

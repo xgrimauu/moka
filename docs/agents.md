@@ -176,7 +176,7 @@ Prefer `--json` and scoped flags to keep context small and parse results determi
 # Check dependencies and inspect which ones use java.lang.reflect
 moka deps --json
 
-# Lint only the file you edited, or lint the whole project strictly
+# Lint only the file you edited in src/main or src/test, or lint the whole project strictly
 moka lint --file src/main/Main.java --json
 moka lint --strict --json
 
