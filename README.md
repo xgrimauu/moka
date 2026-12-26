@@ -146,11 +146,11 @@ main = "Main"
 [dependencies]
 moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
 
-# Test-only source dependencies: excluded from moka run, moka lint, and fat JARs
+# Test-only source dependencies: excluded from moka run and fat JARs; moka lint sees them from src/test only
 [test.dependencies]
 moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
 
-# Test-only Maven JARs: excluded from moka run, moka lint, and fat JARs
+# Test-only Maven JARs: excluded from moka run and fat JARs; moka lint sees them from src/test only
 [test.maven]
 "org.junit.jupiter:junit-jupiter" = "5.11.4"
 
@@ -179,7 +179,7 @@ Every remote dependency is pinned by commit or URL and SHA-256 in `moka.lock`. `
 - Compilation and linting run inside a small persistent Java worker over a Unix domain socket, capped at 128 megabytes of heap with automatic idle shutdown. You never pay cold `javac` startup on every edit.
 - Incremental compilation hashes each class's public bytecode ABI and tracks class dependencies in Go. Method-body edits recompile only the edited file, while public signature changes recompile only affected dependents.
 - `moka test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
-- `moka lint` combines `javac -Xlint` warnings with Java abstract syntax tree rules written against `jdk.compiler` inside the same warm worker.
+- `moka lint` combines `javac -Xlint` warnings with Java abstract syntax tree rules written against `jdk.compiler` inside the same warm worker. It checks `src/main` and `src/test` with the same `[lint]` levels.
 - `moka build` outputs one deterministic, self-contained executable fat JAR by default.
 
 ## Benchmarks
@@ -253,6 +253,7 @@ moka test --json
 moka test --timing
 moka lint
 moka lint --file src/main/Main.java
+moka lint --file src/test/RouterTest.java
 moka lint --strict
 moka lint --json
 ```

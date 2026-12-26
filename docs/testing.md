@@ -53,7 +53,7 @@ moka add --test ../moka-arch
 moka add --test github.com/xgrimauu/moka-arch@v0.2.0
 ```
 
-This adds the entry to `[test.dependencies]` in `moka.toml` and pins remote Git packages by commit and SHA-256 under `[[test_git]]` in `moka.lock`. Test-only dependencies never enter `src/main`, `moka run`, `moka lint`, or `moka build` fat JARs.
+This adds the entry to `[test.dependencies]` in `moka.toml` and pins remote Git packages by commit and SHA-256 under `[[test_git]]` in `moka.lock`. Test-only dependencies never enter `src/main`, `moka run`, or `moka build` fat JARs. `moka lint` puts them on the class path of `src/test` only.
 
 For example, [moka-arch](https://github.com/xgrimauu/moka-arch) enforces hexagonal architecture rules in plain `void test*()` methods using Java 25's `java.lang.classfile` API:
 
@@ -169,7 +169,7 @@ Measured locally on an Apple Silicon MacBook Pro with Temurin JDK 25.0.2 and a w
 moka add --test org.junit.jupiter:junit-jupiter:5.11.4
 ```
 
-This adds `org.junit.jupiter:junit-jupiter` under `[test.maven]` in `moka.toml` and pins its transitive artifacts under `[[test_maven]]` in `moka.lock`. Whenever `junit-jupiter-api` or `junit-platform-engine` is resolved, `moka` automatically resolves matching `junit-jupiter-engine` and `junit-platform-launcher` versions into `[[test_maven]]`. Test Maven JARs stay strictly excluded from `src/main`, `moka run`, `moka lint`, and production fat JARs.
+This adds `org.junit.jupiter:junit-jupiter` under `[test.maven]` in `moka.toml` and pins its transitive artifacts under `[[test_maven]]` in `moka.lock`. Whenever `junit-jupiter-api` or `junit-platform-engine` is resolved, `moka` automatically resolves matching `junit-jupiter-engine` and `junit-platform-launcher` versions into `[[test_maven]]`. Test Maven JARs stay strictly excluded from `src/main`, `moka run`, and production fat JARs. `moka lint` puts them on the class path of `src/test` only.
 
 ### How JUnit 5 discovery stays fast
 

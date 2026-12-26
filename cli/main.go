@@ -105,7 +105,7 @@ var commandHelp = []commandDoc{
   moka run app.jar world`},
 	{"build", "[flags] [file.java|dir]", "Build a self-contained JAR from a file or project (default: current directory).", "moka build -o app.jar ."},
 	{"test", "[flags] [dir]", "Run tests in src/test with assertions enabled. Use non-private void test*() methods or JUnit 5.", "moka test --filter EchoTest#testEcho --json"},
-	{"lint", "[flags] [file.java|dir]", "Check a Java file or project (default: current directory).", "moka lint --file src/main/Main.java --json"},
+	{"lint", "[flags] [file.java|dir]", "Check a Java file, or src/main and src/test of a project (default: current directory).", "moka lint --file src/main/Main.java --json"},
 	{"new", "[flags] <path>", "Create a project in a new directory.", quickstart},
 	{"init", "[flags] [path]", "Initialize an existing directory (default: current directory).", "moka init ."},
 	{"add", "[flags] <path|repo@ref|group:artifact:version>", "Add one dependency to the current moka.toml. --test and --processor are mutually exclusive.", `moka add github.com/xgrimauu/moka-web@v0.3.0

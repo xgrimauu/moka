@@ -49,7 +49,9 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	var targetFileAbs string
 	var manifest *Manifest
 	var resolvedDir string
-	var filesToCompile []string
+	var mainLabel string
+	var mainSources, testSources []sourceFile
+	var mainFiles []string
 
 	if options.File != "" {
 		fileInfo, err := os.Stat(options.File)
@@ -68,19 +70,17 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 		}
 		targetFileAbs = absFile
 
-		if projectRoot, foundManifest := findEnclosingProject(absFile, projectDir); projectRoot != "" {
-			resolvedDir = projectRoot
-			manifest = foundManifest
-			sources, _, _, err := collectSources(projectRoot)
-			if err == nil && containsSourceAbs(sources, absFile) {
-				filesToCompile = make([]string, len(sources))
-				for i, source := range sources {
-					filesToCompile[i] = source.AbsPath
-				}
+		resolvedDir, manifest = findEnclosingProject(absFile, projectDir)
+		if resolvedDir != "" {
+			mainSources, mainLabel, _, _ = collectMainSourcesIfPresent(resolvedDir)
+			if containsSourceAbs(mainSources, absFile) {
+				mainFiles = sourcePaths(mainSources)
+			} else if testSources, _, _ = collectTestSources(resolvedDir); !containsSourceAbs(testSources, absFile) {
+				testSources = nil
 			}
 		}
-		if len(filesToCompile) == 0 {
-			filesToCompile = []string{absFile}
+		if len(mainFiles) == 0 && len(testSources) == 0 {
+			mainFiles = []string{absFile}
 		}
 	} else {
 		absDir, err := filepath.Abs(projectDir)
@@ -95,93 +95,151 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 		if hasManifest {
 			manifest = loadedManifest
 		}
-		sources, _, _, err := collectSources(absDir)
-		if err != nil {
+		if mainSources, mainLabel, _, err = collectMainSourcesIfPresent(absDir); err != nil {
 			return LintResult{}, err
 		}
-		filesToCompile = make([]string, len(sources))
-		for i, source := range sources {
-			filesToCompile[i] = source.AbsPath
+		if testSources, _, err = collectTestSources(absDir); err != nil {
+			return LintResult{}, err
 		}
+		if len(mainSources) == 0 && len(testSources) == 0 {
+			return LintResult{}, fmt.Errorf("no .java files found in %s", absDir)
+		}
+		mainFiles = sourcePaths(mainSources)
 	}
 
-	effectiveRelease := options.Release
-	if effectiveRelease == "" {
-		effectiveRelease = manifest.javacRelease()
+	compileOptions := CompileOptions{
+		Release:       options.Release,
+		EnablePreview: options.EnablePreview,
+		NoDaemon:      options.NoDaemon,
 	}
-	if options.EnablePreview && effectiveRelease == "" && jdk.MajorVersion > 0 {
-		effectiveRelease = strconv.Itoa(jdk.MajorVersion)
+	if compileOptions.Release == "" {
+		compileOptions.Release = manifest.javacRelease()
+	}
+	if compileOptions.EnablePreview && compileOptions.Release == "" && jdk.MajorVersion > 0 {
+		compileOptions.Release = strconv.Itoa(jdk.MajorVersion)
 	}
 
-	var classpaths []string
-	var processorPaths []string
+	var deps ResolvedDeps
 	if manifest != nil && resolvedDir != "" {
-		compileOptions := CompileOptions{
-			Release:       effectiveRelease,
-			EnablePreview: options.EnablePreview,
-			NoDaemon:      options.NoDaemon,
-		}
-		deps, err := resolveProjectDeps(jdk, cacheDir, resolvedDir, manifest, compileOptions, false)
+		var err error
+		deps, err = resolveProjectDeps(jdk, cacheDir, resolvedDir, manifest, compileOptions, false)
 		if err != nil {
 			return LintResult{}, err
 		}
-		classpaths = deps.Classpaths()
-		processorPaths = deps.ProcessorPaths()
 	}
 
-	var outDir, generatedDir string
-	if len(processorPaths) > 0 {
-		tempRoot := filepath.Join(cacheDir, "tmp")
-		if err := os.MkdirAll(tempRoot, 0o755); err != nil {
-			return LintResult{}, err
-		}
-		tempDir, err := os.MkdirTemp(tempRoot, "lint-*")
-		if err != nil {
-			return LintResult{}, err
-		}
-		defer os.RemoveAll(tempDir)
-		generatedDir = filepath.Join(tempDir, "generated")
-		if err := os.MkdirAll(generatedDir, 0o755); err != nil {
-			return LintResult{}, err
-		}
-		outDir = tempDir
-	}
-	javacOptions := buildJavacOptions(outDir, classpaths, processorPaths, generatedDir, effectiveRelease, options.EnablePreview, buildXLintFlag(manifest))
-
+	xlintFlag := buildXLintFlag(manifest)
 	activeRules := activeWorkerLintRules(manifest)
-	var response workerResponse
-	usedWorker := false
+	usedWorker := !options.NoDaemon
+	var stdioWorker *StdioWorker
+	defer func() {
+		if stdioWorker != nil {
+			stdioWorker.Close()
+		}
+	}()
+	lintFiles := func(classpath, files []string) ([]LintDiagnostic, error) {
+		var outDir, generatedDir string
+		processorPaths := deps.ProcessorPaths()
+		if len(processorPaths) > 0 {
+			tempRoot := filepath.Join(cacheDir, "tmp")
+			if err := os.MkdirAll(tempRoot, 0o755); err != nil {
+				return nil, err
+			}
+			tempDir, err := os.MkdirTemp(tempRoot, "lint-*")
+			if err != nil {
+				return nil, err
+			}
+			defer os.RemoveAll(tempDir)
+			generatedDir = filepath.Join(tempDir, "generated")
+			if err := os.MkdirAll(generatedDir, 0o755); err != nil {
+				return nil, err
+			}
+			outDir = tempDir
+		}
+		javacOptions := buildJavacOptions(outDir, classpath, processorPaths, generatedDir, compileOptions.Release, options.EnablePreview, xlintFlag)
 
-	if !options.NoDaemon {
-		daemonResponse, err := sendDaemonRequest(jdk, cacheDir, encodeLintRequest(javacOptions, activeRules, filesToCompile))
-		if err == nil {
-			response = daemonResponse
-			usedWorker = true
-		} else {
-			var unavailableErr daemonUnavailableError
-			if !errors.As(err, &unavailableErr) {
-				return LintResult{}, err
+		var response workerResponse
+		if usedWorker {
+			daemonResponse, err := sendDaemonRequest(jdk, cacheDir, encodeLintRequest(javacOptions, activeRules, files))
+			if err == nil {
+				response = daemonResponse
+			} else {
+				var unavailableErr daemonUnavailableError
+				if !errors.As(err, &unavailableErr) {
+					return nil, err
+				}
+				usedWorker = false
 			}
 		}
+		if !usedWorker {
+			var err error
+			if stdioWorker == nil {
+				if stdioWorker, err = startStdioWorker(jdk, cacheDir); err != nil {
+					return nil, err
+				}
+			}
+			if response, err = stdioWorker.sendRequest(encodeLintRequest(javacOptions, activeRules, files)); err != nil {
+				return nil, err
+			}
+		}
+
+		var diagnostics []LintDiagnostic
+		if err := json.Unmarshal([]byte(response.Diagnostics), &diagnostics); err != nil {
+			if !response.OK && strings.TrimSpace(response.Diagnostics) != "" {
+				return nil, errors.New(strings.TrimSpace(response.Diagnostics))
+			}
+			return nil, fmt.Errorf("decode worker lint diagnostics: %w", err)
+		}
+		if !response.OK && len(diagnostics) == 0 {
+			return nil, errors.New("javac lint failed")
+		}
+		return diagnostics, nil
 	}
 
-	if !usedWorker {
-		stdioResponse, err := lintViaStdio(jdk, cacheDir, javacOptions, activeRules, filesToCompile)
+	isCompileError := func(diagnostic LintDiagnostic) bool {
+		return diagnostic.Rule == "compile" && diagnostic.Severity == "error"
+	}
+	var diagnostics []LintDiagnostic
+	mainCompiles := true
+	if len(mainFiles) > 0 {
+		var err error
+		if diagnostics, err = lintFiles(deps.Classpaths(), mainFiles); err != nil {
+			return LintResult{}, err
+		}
+		mainCompiles = !slices.ContainsFunc(diagnostics, isCompileError)
+	}
+	testFiles := sourcePaths(testSources)
+	var testClasspath []string
+	if len(testFiles) > 0 && mainCompiles && len(mainSources) > 0 {
+		mainResult, err := compileSourcesWithInputs(jdk, cacheDir, mainLabel, mainSources, compileOptions, deps.BuildInputs(), true)
+		if err != nil {
+			var compileErr *CompileError
+			if !errors.As(err, &compileErr) || len(mainFiles) > 0 {
+				return LintResult{}, err
+			}
+			mainDiagnostics, lintErr := lintFiles(deps.Classpaths(), sourcePaths(mainSources))
+			if lintErr != nil {
+				return LintResult{}, lintErr
+			}
+			diagnostics = slices.DeleteFunc(mainDiagnostics, func(diagnostic LintDiagnostic) bool {
+				return !isCompileError(diagnostic)
+			})
+			if len(diagnostics) == 0 {
+				return LintResult{}, err
+			}
+			mainCompiles = false
+			targetFileAbs = ""
+		}
+		testClasspath = append(testClasspath, mainResult.ClassesDir)
+	}
+	if len(testFiles) > 0 && mainCompiles {
+		testClasspath = append(testClasspath, deps.TestClasspaths()...)
+		testClasspath = append(testClasspath, deps.Classpaths()...)
+		testDiagnostics, err := lintFiles(testClasspath, testFiles)
 		if err != nil {
 			return LintResult{}, err
 		}
-		response = stdioResponse
-	}
-
-	var diagnostics []LintDiagnostic
-	if err := json.Unmarshal([]byte(response.Diagnostics), &diagnostics); err != nil {
-		if !response.OK && strings.TrimSpace(response.Diagnostics) != "" {
-			return LintResult{}, errors.New(strings.TrimSpace(response.Diagnostics))
-		}
-		return LintResult{}, fmt.Errorf("decode worker lint diagnostics: %w", err)
-	}
-	if !response.OK && len(diagnostics) == 0 {
-		return LintResult{}, errors.New("javac lint failed")
+		diagnostics = append(diagnostics, testDiagnostics...)
 	}
 
 	if targetFileAbs != "" {
@@ -204,10 +262,18 @@ func runLint(jdk JDK, cacheDir, projectDir string, options LintOptions) (LintRes
 	return LintResult{
 		Diagnostics: diagnostics,
 		Manifest:    manifest,
-		FileCount:   len(filesToCompile),
+		FileCount:   len(mainFiles) + len(testFiles),
 		UsedWorker:  usedWorker,
 		Duration:    time.Since(start),
 	}, nil
+}
+
+func sourcePaths(sources []sourceFile) []string {
+	paths := make([]string, len(sources))
+	for i, source := range sources {
+		paths[i] = source.AbsPath
+	}
+	return paths
 }
 
 func buildXLintFlag(manifest *Manifest) string {
