@@ -267,20 +267,36 @@ func runJavac(jdk JDK, cacheDir string, opts CompileOptions, javacOpts, filePath
 	return output, false, nil
 }
 
-func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceFile, options CompileOptions, inputs BuildInputs, inspectMain bool) (CompileResult, error) {
-	start := time.Now()
+type compileKeys struct {
+	options  CompileOptions
+	buildKey string
+	entryDir string
+	scopeKey string
+}
 
-	effectiveOptions := options
-	if effectiveOptions.EnablePreview && effectiveOptions.Release == "" && jdk.MajorVersion > 0 {
-		effectiveOptions.Release = strconv.Itoa(jdk.MajorVersion)
+func computeCompileKeys(jdk JDK, cacheDir, label string, sources []sourceFile, options CompileOptions, inputs BuildInputs) compileKeys {
+	if options.EnablePreview && options.Release == "" && jdk.MajorVersion > 0 {
+		options.Release = strconv.Itoa(jdk.MajorVersion)
 	}
 
 	allTokens := make([]string, 0, len(inputs.ClasspathTokens)+len(inputs.ProcessorTokens))
 	allTokens = append(allTokens, inputs.ClasspathTokens...)
 	allTokens = append(allTokens, inputs.ProcessorTokens...)
 
-	buildKey := computeBuildKey(jdk, sources, effectiveOptions, allTokens...)
-	entryDir := buildCacheEntryDir(cacheDir, buildKey)
+	buildKey := computeBuildKey(jdk, sources, options, allTokens...)
+	return compileKeys{
+		options:  options,
+		buildKey: buildKey,
+		entryDir: buildCacheEntryDir(cacheDir, buildKey),
+		scopeKey: computeIncrementalScopeKey(jdk, label, sources, options, allTokens),
+	}
+}
+
+func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceFile, options CompileOptions, inputs BuildInputs, inspectMain bool) (CompileResult, error) {
+	start := time.Now()
+
+	keys := computeCompileKeys(jdk, cacheDir, label, sources, options, inputs)
+	effectiveOptions, buildKey, entryDir, scopeKey := keys.options, keys.buildKey, keys.entryDir, keys.scopeKey
 
 	if !effectiveOptions.NoCache {
 		if meta, classesDir, ok := loadCacheEntry(entryDir); ok {
@@ -295,7 +311,6 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 		}
 	}
 
-	scopeKey := computeIncrementalScopeKey(jdk, label, sources, effectiveOptions, allTokens)
 	if incrementalResult, handled, err := tryIncrementalCompile(jdk, cacheDir, scopeKey, buildKey, entryDir, label, sources, effectiveOptions, inputs, inspectMain, start); err != nil {
 		return CompileResult{}, err
 	} else if handled {

@@ -1472,21 +1472,27 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 		t.Fatalf("expected daemon pid=%d to stay active after warm run, got %q", pid1, stdout)
 	}
 
-	// moka clean removes cache subdirectories and stops the worker process cleanly.
-	code, stdout, stderr = execCLI(t, cacheDir, "", "clean")
+	// moka clean --all-projects removes the build subdirectories, keeps deps and stops the worker.
+	if err := os.MkdirAll(filepath.Join(cacheDir, "deps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = execCLI(t, cacheDir, "", "clean", "--all-projects")
 	if code != 0 || stdout != "removed the build outputs of every project on this machine from "+cacheDir+"\nstopped the compiler worker\n" {
-		t.Fatalf("moka clean failed: code=%d out=%q err=%q", code, stdout, stderr)
+		t.Fatalf("moka clean --all-projects failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	assertProcessExited(t, pid1)
 	for _, subdir := range []string{"builds", "incremental", "worker", "tmp"} {
 		if _, err := os.Stat(filepath.Join(cacheDir, subdir)); !os.IsNotExist(err) {
-			t.Fatalf("expected %s removed after moka clean, err=%v", subdir, err)
+			t.Fatalf("expected %s removed after moka clean --all-projects, err=%v", subdir, err)
 		}
+	}
+	if !isExistingDir(filepath.Join(cacheDir, "deps")) {
+		t.Fatal("expected deps kept after moka clean --all-projects")
 	}
 
 	code, stdout, _ = execCLI(t, cacheDir, "", "daemon", "status")
 	if code != 0 || !strings.HasPrefix(stdout, "stopped ") {
-		t.Fatalf("expected stopped status after moka clean, got %q", stdout)
+		t.Fatalf("expected stopped status after moka clean --all-projects, got %q", stdout)
 	}
 
 	// Start daemon again, perform warm run, then explicitly test `moka daemon stop`.
@@ -1513,6 +1519,107 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 	code, stdout, _ = execCLI(t, cacheDir, "", "daemon", "status")
 	if code != 0 || !strings.HasPrefix(stdout, "stopped ") {
 		t.Fatalf("expected stopped status after moka daemon stop, got %q", stdout)
+	}
+}
+
+func TestIntegrationCleanProject(t *testing.T) {
+	cacheDir := t.TempDir()
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatalf("detectJDK: %v", err)
+	}
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+
+	writeJavaFile(t, root, "lib/moka.toml", "name = \"lib\"\n")
+	writeJavaFile(t, root, "lib/src/main/lib/Words.java", "package lib;\npublic class Words { public static String hello() { return \"hello\"; } }\n")
+	for _, name := range []string{"one", "two"} {
+		manifest := "name = \"" + name + "\"\n"
+		if name == "one" {
+			manifest += "\n[dependencies]\nlib = \"../lib\"\n"
+		}
+		writeJavaFile(t, root, name+"/moka.toml", manifest)
+		writeJavaFile(t, root, name+"/src/main/app/Main.java", "package app;\npublic class Main { public static void main(String[] args) { System.out.println(Greeter.greet()); } }\n")
+		greeting := `"hello"`
+		if name == "one" {
+			greeting = "lib.Words.hello()"
+		}
+		writeJavaFile(t, root, name+"/src/main/app/Greeter.java", "package app;\npublic class Greeter { public static String greet() { return "+greeting+" + \" "+name+"\"; } }\n")
+		writeJavaFile(t, root, name+"/src/test/app/GreeterTest.java", "package app;\nclass GreeterTest { void testGreet() { assert Greeter.greet().equals(\"hello "+name+"\"); } }\n")
+	}
+
+	stagePattern := regexp.MustCompile(`(main|test) \S+ \(([^)]*)\)`)
+	testStages := func(dir string) map[string]string {
+		t.Helper()
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", "--timing", dir)
+		if code != 0 || !strings.Contains(stdout, "1 passed") {
+			t.Fatalf("moka test %s failed: code=%d out=%q err=%q", dir, code, stdout, stderr)
+		}
+		stages := map[string]string{}
+		for _, match := range stagePattern.FindAllStringSubmatch(stderr, -1) {
+			stages[match[1]] = match[2]
+		}
+		return stages
+	}
+	requireStages := func(dir, wantMain, wantTest string) {
+		t.Helper()
+		if stages := testStages(dir); stages["main"] != wantMain || stages["test"] != wantTest {
+			t.Fatalf("moka test --timing %s: want main (%s) and test (%s), got %v", dir, wantMain, wantTest, stages)
+		}
+	}
+	buildEntries := func() int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(cacheDir, "builds"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	oneDir, twoDir := filepath.Join(root, "one"), filepath.Join(root, "two")
+
+	testStages(oneDir)
+	testStages(twoDir)
+	requireStages(oneDir, "cached, 2 files", "cached")
+	requireStages(twoDir, "cached, 2 files", "cached")
+	workerPID := requireDaemonActive(t, jdk, cacheDir)
+	entriesBefore := buildEntries()
+
+	t.Chdir(oneDir)
+	code, stdout, stderr := execCLI(t, cacheDir, "", "clean")
+	if code != 0 || stdout != "removed the main and test build outputs of "+oneDir+"\n" || stderr != "" {
+		t.Fatalf("moka clean failed: code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	if entries := buildEntries(); entries != entriesBefore-2 {
+		t.Fatalf("expected moka clean to remove 2 of %d build entries, %d left", entriesBefore, entries)
+	}
+	code, stdout, stderr = execCLI(t, cacheDir, "", "clean")
+	if code != 0 || stdout != "nothing to remove: no build outputs for the current sources of "+oneDir+"\n" || stderr != "" {
+		t.Fatalf("second moka clean: code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	requireStages(twoDir, "cached, 2 files", "cached")
+	requireStages(".", "worker, 2 files", "worker")
+	if pid := requireDaemonActive(t, jdk, cacheDir); pid != workerPID {
+		t.Fatalf("expected moka clean to keep worker pid=%d, got %d", workerPID, pid)
+	}
+
+	t.Chdir(root)
+	code, stdout, stderr = execCLI(t, cacheDir, "", "clean", "two")
+	if code != 0 || stdout != "removed the main and test build outputs of "+twoDir+"\n" || stderr != "" {
+		t.Fatalf("moka clean two failed: code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	requireStages(oneDir, "cached, 2 files", "cached")
+	requireStages(twoDir, "worker, 2 files", "worker")
+
+	writeJavaFile(t, root, "two/src/main/app/Greeter.java", "package app;\npublic class Greeter { public static String greet() { return \"hel\" + \"lo two\"; } }\n")
+	code, stdout, stderr = execCLI(t, cacheDir, "", "clean", "two")
+	if code != 0 || stdout != "removed the main build outputs of "+twoDir+"\n" || stderr != "" {
+		t.Fatalf("moka clean two after an edit failed: code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	requireStages(twoDir, "worker, 2 files", "worker")
+	if pid := requireDaemonActive(t, jdk, cacheDir); pid != workerPID {
+		t.Fatalf("expected moka clean to keep worker pid=%d, got %d", workerPID, pid)
 	}
 }
 

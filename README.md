@@ -266,11 +266,14 @@ moka daemon status
 moka daemon start
 moka daemon stop
 moka clean
+moka clean --all-projects
 moka clean --all
 moka version
 ```
 
-`moka clean` removes the cached build outputs of every project on this machine, not only the current one, and stops the compiler worker. `--all` also removes the downloaded dependencies. To recompile one project from scratch, pass `--no-cache` to `run`, `build` or `test`.
+`moka clean [dir]` removes the build outputs of one project (default: the current directory), so its next `run`, `build` or `test` recompiles `src/main` and `src/test`. Other projects, dependencies and the compiler worker stay. `moka clean --all-projects` removes the build outputs of every project on this machine and stops the compiler worker. `moka clean --all` also removes the downloaded dependencies.
+
+`moka clean` finds a project's outputs from its current sources and `moka.toml`. Outputs of earlier versions of the sources, or built with `--release` or `--enable-preview` on the command line, stay until `moka clean --all-projects`.
 
 ## Plans for the ecosystem
 
