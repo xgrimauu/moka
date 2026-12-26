@@ -411,7 +411,7 @@ func TestCLICommandHelp(t *testing.T) {
 		{"sync", "[dir]", []string{"moka.lock", "moka sync ."}},
 		{"daemon", "<start|stop|status>", []string{"moka daemon status"}},
 		{"version", "", []string{"detected JDK"}},
-		{"clean", "[--all]", []string{"--all", "downloaded dependencies"}},
+		{"clean", "[dir | --all-projects | --all]", []string{"build outputs of one project (default: current directory)", "Dependencies, other projects and the compiler worker stay", "--all-projects", "every project on this machine and stop the compiler worker", "moka clean --all\n", "also remove the downloaded dependencies"}},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			var out, stderr bytes.Buffer
@@ -447,7 +447,10 @@ func TestCLIUsageErrors(t *testing.T) {
 		{[]string{"run", "--unknown", "--help"}, "Usage: moka run"},
 		{[]string{"daemon", "--unknown"}, "Usage: moka daemon"},
 		{[]string{"version", "--unknown"}, "Usage: moka version"},
-		{[]string{"clean", "--unknown"}, "Usage: moka clean"},
+		{[]string{"clean", "--unknown"}, "Usage: moka clean [dir | --all-projects | --all]"},
+		{[]string{"clean", "--all-projects", "."}, "moka clean: --all-projects and --all take no directory"},
+		{[]string{"clean", ".", "--all"}, "moka clean: --all-projects and --all take no directory"},
+		{[]string{"clean", "one", "two"}, "moka clean: expected at most one project directory"},
 	} {
 		var out, stderr bytes.Buffer
 		code := runCLI(tc.args, nil, &out, &stderr)
@@ -470,12 +473,31 @@ func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 		t.Fatalf("expected build cache entries, err=%v len=%d", err, len(entries))
 	}
 
-	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "clean")
-	if exitCode != 0 || !strings.Contains(stdout, "cleaned") {
-		t.Fatalf("clean failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "clean", workDir)
+	if exitCode != 2 || stdout != "" || !strings.Contains(stderr, "is not a project (no moka.toml)") || !strings.Contains(stderr, "`moka clean --all-projects`") {
+		t.Fatalf("clean outside a project: code=%d out=%q err=%q", exitCode, stdout, stderr)
+	}
+	if remaining, err := os.ReadDir(filepath.Join(cacheDir, "builds")); err != nil || len(remaining) != len(entries) {
+		t.Fatalf("clean outside a project must remove nothing, err=%v len=%d", err, len(remaining))
+	}
+
+	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "clean", "--all-projects")
+	if exitCode != 0 || !strings.HasPrefix(stdout, "removed the build outputs of every project on this machine from "+cacheDir+"\n") {
+		t.Fatalf("clean --all-projects failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "builds")); !os.IsNotExist(err) {
-		t.Fatalf("expected builds dir deleted after clean, err=%v", err)
+		t.Fatalf("expected builds dir deleted after clean --all-projects, err=%v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(cacheDir, "deps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "clean", "--all")
+	if exitCode != 0 || stdout != "removed the build outputs and downloaded dependencies of every project on this machine from "+cacheDir+"\n" {
+		t.Fatalf("clean --all failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "deps")); !os.IsNotExist(err) {
+		t.Fatalf("expected deps dir deleted after clean --all, err=%v", err)
 	}
 
 	exitCode, stdout, _ = execCLI(t, cacheDir, "", "version")

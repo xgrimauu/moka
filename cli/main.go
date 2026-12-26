@@ -116,7 +116,10 @@ var commandHelp = []commandDoc{
 	{"sync", "[dir]", "Resolve project dependencies and refresh moka.lock.", "moka sync ."},
 	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
 	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
-	{"clean", "[--all]", "Remove cached build outputs.", "moka clean"},
+	{"clean", "[dir | --all-projects | --all]", `Remove the build outputs of one project (default: current directory): what run, build and test would reuse for its current sources, with or without --enable-preview. Dependencies, other projects and the compiler worker stay.
+Outputs built with an explicit --release stay. An output that an identical checkout, or a project that depends on this one, shares is removed too, and that project recompiles it once.`, `moka clean
+  moka clean --all-projects
+  moka clean --all`},
 	{"setup", "[--offline]", "Install Moka's JDK 25 or validate MOKA_JAVA_HOME.", "moka setup"},
 	{"version", "", "Show the moka version and detected JDK.", "moka version"},
 }
@@ -1060,13 +1063,25 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 
 func cmdClean(args []string, stdout, stderr io.Writer) int {
 	flagSet := commandFlags("clean", stderr)
-	var cleanAll bool
-	flagSet.BoolVar(&cleanAll, "all", false, "also remove cached downloaded dependencies")
-	if err := flagSet.Parse(args); err != nil {
+	var cleanAllProjects, cleanAll bool
+	flagSet.BoolVar(&cleanAllProjects, "all-projects", false, "remove the build outputs of every project on this machine and stop the compiler worker")
+	flagSet.BoolVar(&cleanAll, "all", false, "like --all-projects, and also remove the downloaded dependencies")
+	if err := flagSet.Parse(reorderFlags(args)); err != nil {
 		return flagExitCode(flagSet, stdout, err)
 	}
+	if !cleanAllProjects && !cleanAll {
+		if flagSet.NArg() > 1 {
+			fmt.Fprintln(stderr, "moka clean: expected at most one project directory")
+			return 2
+		}
+		projectDir := "."
+		if flagSet.NArg() == 1 {
+			projectDir = flagSet.Arg(0)
+		}
+		return cleanProject(projectDir, stdout, stderr)
+	}
 	if flagSet.NArg() != 0 {
-		fmt.Fprintln(stderr, "moka clean: unexpected arguments")
+		fmt.Fprintln(stderr, "moka clean: --all-projects and --all take no directory")
 		return 2
 	}
 	cacheDir, err := resolveCacheDir()
@@ -1074,12 +1089,15 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
+	workerStopped := false
 	if jdk, err := detectJDK(); err == nil {
-		_, _ = stopDaemon(jdk, cacheDir)
+		workerStopped, _ = stopDaemon(jdk, cacheDir)
 	}
 	subdirs := []string{"builds", "incremental", "worker", "tmp"}
+	removed := "build outputs"
 	if cleanAll {
 		subdirs = append(subdirs, "deps")
+		removed = "build outputs and downloaded dependencies"
 	}
 	for _, subdir := range subdirs {
 		if err := os.RemoveAll(filepath.Join(cacheDir, subdir)); err != nil {
@@ -1087,7 +1105,80 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "cleaned %s\n", cacheDir)
+	fmt.Fprintf(stdout, "removed the %s of every project on this machine from %s\n", removed, cacheDir)
+	if workerStopped {
+		fmt.Fprintln(stdout, "stopped the compiler worker")
+	}
+	return 0
+}
+
+func cleanProject(projectDir string, stdout, stderr io.Writer) int {
+	absProjectDir, err := filepath.Abs(projectDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "moka clean: %v\n", err)
+		return 1
+	}
+	if _, err := os.Stat(filepath.Join(absProjectDir, manifestFileName)); err != nil {
+		fmt.Fprintf(stderr, "moka clean: %s is not a project (no %s); to remove the build outputs of every project, run `moka clean --all-projects`\n", absProjectDir, manifestFileName)
+		return 2
+	}
+	cacheDir, jdk, err := resolveToolchain()
+	if err != nil {
+		fmt.Fprintf(stderr, "moka clean: %v\n", err)
+		return 1
+	}
+	mainSources, label, hasMain, err := collectMainSourcesIfPresent(absProjectDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "moka clean: %v\n", err)
+		return 1
+	}
+	testSources, hasTest, err := collectTestSources(absProjectDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "moka clean: %v\n", err)
+		return 1
+	}
+
+	discard := func(keys compileKeys) bool {
+		lastBuild, hadState := loadIncState(cacheDir, keys.scopeKey)
+		if hadState {
+			_ = os.Remove(incStatePath(cacheDir, keys.scopeKey))
+			discardCacheEntry(cacheDir, buildCacheEntryDir(cacheDir, lastBuild.BuildKey))
+		}
+		return discardCacheEntry(cacheDir, keys.entryDir) || hadState
+	}
+	var removedMain, removedTest bool
+	for _, enablePreview := range []bool{false, true} {
+		options := CompileOptions{EnablePreview: enablePreview, KeysOnly: true}
+		_, deps, _, err := loadProjectDeps(jdk, cacheDir, absProjectDir, &options, nil)
+		if errors.Is(err, errDepsNotPrepared) {
+			break
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "moka clean: %v\n", err)
+			return 1
+		}
+		var mainKeys compileKeys
+		if hasMain {
+			mainKeys = computeCompileKeys(jdk, cacheDir, label, mainSources, options, deps.BuildInputs())
+			removedMain = discard(mainKeys) || removedMain
+		}
+		if hasTest {
+			testInputs := testBuildInputs(deps, hasMain, filepath.Join(mainKeys.entryDir, "classes"), mainKeys.buildKey)
+			removedTest = discard(computeCompileKeys(jdk, cacheDir, testCompileLabel(label), testSources, options, testInputs)) || removedTest
+		}
+	}
+	var removed []string
+	if removedMain {
+		removed = append(removed, "main")
+	}
+	if removedTest {
+		removed = append(removed, "test")
+	}
+	if len(removed) == 0 {
+		fmt.Fprintf(stdout, "nothing to remove for the current sources of %s; `moka clean --all-projects` removes every build output\n", absProjectDir)
+		return 0
+	}
+	fmt.Fprintf(stdout, "removed the %s build outputs of %s\n", strings.Join(removed, " and "), absProjectDir)
 	return 0
 }
 
