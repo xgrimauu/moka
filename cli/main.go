@@ -114,7 +114,8 @@ var commandHelp = []commandDoc{
 	{"sync", "[dir]", "Resolve project dependencies and refresh moka.lock.", "moka sync ."},
 	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
 	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
-	{"clean", "[--all]", "Remove cached build outputs.", "moka clean"},
+	{"clean", "[--all]", "Remove the cached build outputs of every project on this machine and stop the compiler worker. To recompile one project from scratch, pass --no-cache to run, build or test.", `moka clean
+  moka build --no-cache .`},
 	{"setup", "[--offline]", "Install Moka's JDK 25 or validate MOKA_JAVA_HOME.", "moka setup"},
 	{"version", "", "Show the moka version and detected JDK.", "moka version"},
 }
@@ -1069,12 +1070,15 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
+	workerStopped := false
 	if jdk, err := detectJDK(); err == nil {
-		_, _ = stopDaemon(jdk, cacheDir)
+		workerStopped, _ = stopDaemon(jdk, cacheDir)
 	}
 	subdirs := []string{"builds", "incremental", "worker", "tmp"}
+	removed := "build outputs"
 	if cleanAll {
 		subdirs = append(subdirs, "deps")
+		removed = "build outputs and downloaded dependencies"
 	}
 	for _, subdir := range subdirs {
 		if err := os.RemoveAll(filepath.Join(cacheDir, subdir)); err != nil {
@@ -1082,7 +1086,10 @@ func cmdClean(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "cleaned %s\n", cacheDir)
+	fmt.Fprintf(stdout, "removed the %s of every project on this machine from %s\n", removed, cacheDir)
+	if workerStopped {
+		fmt.Fprintln(stdout, "stopped the compiler worker")
+	}
 	return 0
 }
 

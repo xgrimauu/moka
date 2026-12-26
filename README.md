@@ -268,6 +268,8 @@ moka clean --all
 moka version
 ```
 
+`moka clean` removes the cached build outputs of every project on this machine, not only the current one, and stops the compiler worker. `--all` also removes the downloaded dependencies. To recompile one project from scratch, pass `--no-cache` to `run`, `build` or `test`.
+
 ## Plans for the ecosystem
 
 The build tool is only half the story. Modern Java already has virtual threads, `HttpServer`, `HttpClient`, records, and `java.lang.classfile` in the JDK. Most everyday backend work does not need megabytes of reflection frameworks on top of it.

@@ -186,7 +186,12 @@ moka test --json --timing
 
 # Build the final executable fat JAR
 moka build --timing
+
+# Recompile this project from scratch without touching other projects
+moka test --no-cache --json
 ```
+
+To start one project from clean, use `--no-cache`, not `moka clean`. `moka clean` removes the cached build outputs of every project on the machine and stops the compiler worker that other Moka sessions share.
 
 ## Checklist before finishing a change
 
