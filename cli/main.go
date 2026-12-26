@@ -116,7 +116,8 @@ var commandHelp = []commandDoc{
 	{"sync", "[dir]", "Resolve project dependencies and refresh moka.lock.", "moka sync ."},
 	{"deps", "[--json] [dir]", "List project dependencies and their use of reflection.", "moka deps --json ."},
 	{"daemon", "<start|stop|status>", "Manage the compiler worker.", "moka daemon status"},
-	{"clean", "[dir | --all-projects | --all]", "Remove the build outputs of one project (default: current directory): what run, build and test would reuse for its current sources. Dependencies, other projects and the compiler worker stay.", `moka clean
+	{"clean", "[dir | --all-projects | --all]", `Remove the build outputs of one project (default: current directory): what run, build and test would reuse for its current sources, with or without --enable-preview. Dependencies, other projects and the compiler worker stay.
+Outputs built with an explicit --release stay. An output that an identical checkout, or a project that depends on this one, shares is removed too, and that project recompiles it once.`, `moka clean
   moka clean --all-projects
   moka clean --all`},
 	{"setup", "[--offline]", "Install Moka's JDK 25 or validate MOKA_JAVA_HOME.", "moka setup"},
@@ -1126,12 +1127,6 @@ func cleanProject(projectDir string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
-	var options CompileOptions
-	_, deps, _, err := loadProjectDeps(jdk, cacheDir, absProjectDir, &options, nil)
-	if err != nil {
-		printCompileError(stderr, "clean", err)
-		return 1
-	}
 	mainSources, label, hasMain, err := collectMainSourcesIfPresent(absProjectDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
@@ -1139,10 +1134,6 @@ func cleanProject(projectDir string, stdout, stderr io.Writer) int {
 	}
 	testSources, hasTest, err := collectTestSources(absProjectDir)
 	if err != nil {
-		fmt.Fprintf(stderr, "moka clean: %v\n", err)
-		return 1
-	}
-	if err := os.MkdirAll(filepath.Join(cacheDir, "tmp"), 0o755); err != nil {
 		fmt.Fprintf(stderr, "moka clean: %v\n", err)
 		return 1
 	}
@@ -1155,22 +1146,36 @@ func cleanProject(projectDir string, stdout, stderr io.Writer) int {
 		}
 		return discardCacheEntry(cacheDir, keys.entryDir) || hadState
 	}
-	var removed []string
-	var mainKeys compileKeys
-	if hasMain {
-		mainKeys = computeCompileKeys(jdk, cacheDir, label, mainSources, options, deps.BuildInputs())
-		if discard(mainKeys) {
-			removed = append(removed, "main")
+	var removedMain, removedTest bool
+	for _, enablePreview := range []bool{false, true} {
+		options := CompileOptions{EnablePreview: enablePreview, KeysOnly: true}
+		_, deps, _, err := loadProjectDeps(jdk, cacheDir, absProjectDir, &options, nil)
+		if errors.Is(err, errDepsNotPrepared) {
+			break
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "moka clean: %v\n", err)
+			return 1
+		}
+		var mainKeys compileKeys
+		if hasMain {
+			mainKeys = computeCompileKeys(jdk, cacheDir, label, mainSources, options, deps.BuildInputs())
+			removedMain = discard(mainKeys) || removedMain
+		}
+		if hasTest {
+			testInputs := testBuildInputs(deps, hasMain, filepath.Join(mainKeys.entryDir, "classes"), mainKeys.buildKey)
+			removedTest = discard(computeCompileKeys(jdk, cacheDir, testCompileLabel(label), testSources, options, testInputs)) || removedTest
 		}
 	}
-	if hasTest {
-		testInputs := testBuildInputs(deps, hasMain, filepath.Join(mainKeys.entryDir, "classes"), mainKeys.buildKey)
-		if discard(computeCompileKeys(jdk, cacheDir, testCompileLabel(label), testSources, options, testInputs)) {
-			removed = append(removed, "test")
-		}
+	var removed []string
+	if removedMain {
+		removed = append(removed, "main")
+	}
+	if removedTest {
+		removed = append(removed, "test")
 	}
 	if len(removed) == 0 {
-		fmt.Fprintf(stdout, "nothing to remove: no build outputs for the current sources of %s\n", absProjectDir)
+		fmt.Fprintf(stdout, "nothing to remove for the current sources of %s; `moka clean --all-projects` removes every build output\n", absProjectDir)
 		return 0
 	}
 	fmt.Fprintf(stdout, "removed the %s build outputs of %s\n", strings.Join(removed, " and "), absProjectDir)

@@ -109,6 +109,7 @@ func discardCacheEntry(cacheDir, entryDir string) bool {
 		return false
 	}
 	trashDir := filepath.Join(cacheDir, "tmp", fmt.Sprintf("old-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	_ = os.MkdirAll(filepath.Dir(trashDir), 0o755)
 	_ = os.RemoveAll(trashDir)
 	if err := os.Rename(entryDir, trashDir); err == nil {
 		_ = os.RemoveAll(trashDir)

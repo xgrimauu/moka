@@ -273,7 +273,7 @@ moka version
 
 `moka clean [dir]` removes the build outputs of one project (default: the current directory), so its next `run`, `build` or `test` recompiles `src/main` and `src/test`. Other projects, dependencies and the compiler worker stay. `moka clean --all-projects` removes the build outputs of every project on this machine and stops the compiler worker. `moka clean --all` also removes the downloaded dependencies.
 
-`moka clean` finds a project's outputs from its current sources and `moka.toml`. Outputs of earlier versions of the sources, or built with `--release` or `--enable-preview` on the command line, stay until `moka clean --all-projects`.
+`moka clean` finds a project's outputs from its current sources and `moka.toml`, with and without `--enable-preview`. It never downloads, compiles or starts the worker. Outputs of earlier versions of the sources, or built with an explicit `--release`, stay until `moka clean --all-projects`. An output that an identical checkout, or a project that depends on this one, shares is removed too, and that project recompiles it once.
 
 ## Plans for the ecosystem
 

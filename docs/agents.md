@@ -193,7 +193,7 @@ moka build --timing
 moka clean
 ```
 
-To start one project from clean, run `moka clean` in it: the next `run`, `build` or `test` recompiles its `src/main` and `src/test`. Dependencies, other projects and the compiler worker stay. Do not use `moka clean --all-projects` or `moka clean --all` for this: they remove the build outputs of every project on the machine and stop the compiler worker that other Moka sessions share.
+To start one project from clean, run `moka clean` in it: the next `run`, `build` or `test` recompiles its `src/main` and `src/test`. Dependencies, other projects and the compiler worker stay. Two limits: outputs built with an explicit `--release` stay, and an output that an identical checkout or a project depending on this one shares is removed too, so that project recompiles it once. Do not use `moka clean --all-projects` or `moka clean --all` for this: they remove the build outputs of every project on the machine and stop the compiler worker that other Moka sessions share.
 
 ## Checklist before finishing a change
 

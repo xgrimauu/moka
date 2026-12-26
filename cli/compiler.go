@@ -18,6 +18,7 @@ type CompileOptions struct {
 	EnablePreview bool
 	NoCache       bool
 	NoDaemon      bool
+	KeysOnly      bool
 }
 
 type BuildInputs struct {
@@ -297,6 +298,9 @@ func compileSourcesWithInputs(jdk JDK, cacheDir, label string, sources []sourceF
 
 	keys := computeCompileKeys(jdk, cacheDir, label, sources, options, inputs)
 	effectiveOptions, buildKey, entryDir, scopeKey := keys.options, keys.buildKey, keys.entryDir, keys.scopeKey
+	if effectiveOptions.KeysOnly {
+		return CompileResult{BuildKey: buildKey, ClassesDir: filepath.Join(entryDir, "classes"), FileCount: len(sources)}, nil
+	}
 
 	if !effectiveOptions.NoCache {
 		if meta, classesDir, ok := loadCacheEntry(entryDir); ok {
