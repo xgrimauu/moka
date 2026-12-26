@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -301,6 +302,26 @@ func newDepAppender(target *[]DepInfo) func(DepInfo) {
 	}
 }
 
+var errDepsNotPrepared = errors.New("dependencies are not prepared")
+
+func lockedDepsCached(cacheDir string, lockfile *Lockfile) bool {
+	for _, lockedJars := range [][]LockedJar{lockfile.Maven, lockfile.TestMaven, lockfile.Processors} {
+		for _, jar := range lockedJars {
+			if _, err := os.Stat(mavenCachedJarPath(cacheDir, jar.SHA256)); err != nil {
+				return false
+			}
+		}
+	}
+	for _, lockedGit := range [][]LockedGit{lockfile.Git, lockfile.TestGit} {
+		for _, gitDep := range lockedGit {
+			if !isExistingDir(gitCachedSourceDir(cacheDir, gitDep.Commit)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Manifest, opts CompileOptions, forceSync bool) (ResolvedDeps, error) {
 	if rootManifest == nil {
 		return ResolvedDeps{}, nil
@@ -328,6 +349,9 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 			}
 		}
 
+		if opts.KeysOnly && (lockfile == nil || !lockedDepsCached(cacheDir, lockfile)) {
+			return ResolvedDeps{}, errDepsNotPrepared
+		}
 		if lockfile == nil {
 			lockfile, err = resolveAndWriteLockfile(cacheDir, absProjectDir, rootManifest, manifestHash)
 			if err != nil {
@@ -487,7 +511,7 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 	delete(visiting, absProjectDir)
 
 	// Persist reflection flag back onto newly resolved git lock entries if changed.
-	if lockfile != nil && (len(lockfile.Git) > 0 || len(lockfile.TestGit) > 0) {
+	if lockfile != nil && !opts.KeysOnly && (len(lockfile.Git) > 0 || len(lockfile.TestGit) > 0) {
 		updated := false
 		for _, slice := range [][]LockedGit{lockfile.Git, lockfile.TestGit} {
 			for i, gitDep := range slice {

@@ -97,21 +97,9 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 	}
 
-	testInputs := BuildInputs{
-		ClasspathTokens: []string{"scope:test"},
-		ProcessorPath:   deps.ProcessorPaths(),
-		ProcessorTokens: deps.ProcessorTokens(),
-	}
-	if hasMain {
-		testInputs.Classpath = append(testInputs.Classpath, mainResult.ClassesDir)
-		testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, "main:"+mainResult.BuildKey)
-	}
-	testInputs.Classpath = append(testInputs.Classpath, deps.TestClasspaths()...)
-	testInputs.Classpath = append(testInputs.Classpath, deps.Classpaths()...)
-	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.TestCacheTokens()...)
-	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.CacheTokens()...)
+	testInputs := testBuildInputs(deps, hasMain, mainResult.ClassesDir, mainResult.BuildKey)
 
-	testResult, err := compileSourcesWithInputs(jdk, cacheDir, label+":test", testSources, compileOptions, testInputs, false)
+	testResult, err := compileSourcesWithInputs(jdk, cacheDir, testCompileLabel(label), testSources, compileOptions, testInputs, false)
 	if err != nil {
 		printCompileError(stderr, "test", err)
 		return 1
@@ -262,6 +250,27 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	return exitCode
+}
+
+func testCompileLabel(mainLabel string) string {
+	return mainLabel + ":test"
+}
+
+func testBuildInputs(deps ResolvedDeps, hasMain bool, mainClassesDir, mainBuildKey string) BuildInputs {
+	testInputs := BuildInputs{
+		ClasspathTokens: []string{"scope:test"},
+		ProcessorPath:   deps.ProcessorPaths(),
+		ProcessorTokens: deps.ProcessorTokens(),
+	}
+	if hasMain {
+		testInputs.Classpath = append(testInputs.Classpath, mainClassesDir)
+		testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, "main:"+mainBuildKey)
+	}
+	testInputs.Classpath = append(testInputs.Classpath, deps.TestClasspaths()...)
+	testInputs.Classpath = append(testInputs.Classpath, deps.Classpaths()...)
+	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.TestCacheTokens()...)
+	testInputs.ClasspathTokens = append(testInputs.ClasspathTokens, deps.CacheTokens()...)
+	return testInputs
 }
 
 func buildTestJVMArgs(compileOptions CompileOptions, jvmArgs []string, classpath []string, mainClass string, asJSON bool, filter string) []string {
