@@ -1474,7 +1474,7 @@ func TestIntegrationDaemonLifecycleAndClean(t *testing.T) {
 
 	// moka clean removes cache subdirectories and stops the worker process cleanly.
 	code, stdout, stderr = execCLI(t, cacheDir, "", "clean")
-	if code != 0 || !strings.Contains(stdout, "cleaned ") {
+	if code != 0 || stdout != "removed the build outputs of every project on this machine from "+cacheDir+"\nstopped the compiler worker\n" {
 		t.Fatalf("moka clean failed: code=%d out=%q err=%q", code, stdout, stderr)
 	}
 	assertProcessExited(t, pid1)

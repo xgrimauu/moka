@@ -411,7 +411,7 @@ func TestCLICommandHelp(t *testing.T) {
 		{"sync", "[dir]", []string{"moka.lock", "moka sync ."}},
 		{"daemon", "<start|stop|status>", []string{"moka daemon status"}},
 		{"version", "", []string{"detected JDK"}},
-		{"clean", "[--all]", []string{"--all", "downloaded dependencies"}},
+		{"clean", "[--all]", []string{"every project on this machine", "stop the compiler worker", "pass --no-cache to run, build or test", "moka build --no-cache .", "--all", "downloaded dependencies"}},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			var out, stderr bytes.Buffer
@@ -471,11 +471,22 @@ func TestCLICleanVersionHelpAndUnknown(t *testing.T) {
 	}
 
 	exitCode, stdout, stderr := execCLI(t, cacheDir, "", "clean")
-	if exitCode != 0 || !strings.Contains(stdout, "cleaned") {
+	if exitCode != 0 || !strings.HasPrefix(stdout, "removed the build outputs of every project on this machine from "+cacheDir+"\n") {
 		t.Fatalf("clean failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "builds")); !os.IsNotExist(err) {
 		t.Fatalf("expected builds dir deleted after clean, err=%v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(cacheDir, "deps"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exitCode, stdout, stderr = execCLI(t, cacheDir, "", "clean", "--all")
+	if exitCode != 0 || stdout != "removed the build outputs and downloaded dependencies of every project on this machine from "+cacheDir+"\n" {
+		t.Fatalf("clean --all failed: code=%d out=%q err=%q", exitCode, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "deps")); !os.IsNotExist(err) {
+		t.Fatalf("expected deps dir deleted after clean --all, err=%v", err)
 	}
 
 	exitCode, stdout, _ = execCLI(t, cacheDir, "", "version")
