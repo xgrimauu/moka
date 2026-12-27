@@ -1,6 +1,7 @@
 package worker;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.tools.JavaCompiler;
@@ -25,7 +27,9 @@ import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
 public final class MokaWorker {
-    private static final Object COMPILE_LOCK = new Object();
+    private static final int JAVAC_SLOTS = 2;
+    private static final long LARGE_LINT_SOURCE_BYTES = 512 * 1024;
+    private static final Semaphore FREE_JAVAC_SLOTS = new Semaphore(JAVAC_SLOTS, true);
     private static final JavaCompiler COMPILER = ToolProvider.getSystemJavaCompiler();
     private static final AtomicLong LAST_ACTIVITY = new AtomicLong(System.nanoTime());
     private static final AtomicBoolean RUNNING = new AtomicBoolean(true);
@@ -222,16 +226,17 @@ public final class MokaWorker {
 
         StringWriter writer = new StringWriter();
         boolean succeeded = false;
-        synchronized (COMPILE_LOCK) {
-            try (StandardJavaFileManager fileManager = COMPILER.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
-                Iterable<? extends JavaFileObject> compilationUnits = fileManager.getJavaFileObjectsFromStrings(files);
-                JavaCompiler.CompilationTask task = COMPILER.getTask(writer, fileManager, null, options, null, compilationUnits);
-                succeeded = Boolean.TRUE.equals(task.call());
-            } catch (Exception compileException) {
-                if (writer.getBuffer().length() == 0) {
-                    writer.write(compileException.getMessage() != null ? compileException.getMessage() : compileException.toString());
-                }
+        FREE_JAVAC_SLOTS.acquireUninterruptibly(JAVAC_SLOTS);
+        try (StandardJavaFileManager fileManager = COMPILER.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+            Iterable<? extends JavaFileObject> compilationUnits = fileManager.getJavaFileObjectsFromStrings(files);
+            JavaCompiler.CompilationTask task = COMPILER.getTask(writer, fileManager, null, options, null, compilationUnits);
+            succeeded = Boolean.TRUE.equals(task.call());
+        } catch (Exception compileException) {
+            if (writer.getBuffer().length() == 0) {
+                writer.write(compileException.getMessage() != null ? compileException.getMessage() : compileException.toString());
             }
+        } finally {
+            FREE_JAVAC_SLOTS.release(JAVAC_SLOTS);
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -272,14 +277,37 @@ public final class MokaWorker {
         List<String> rules = decodeRange(parts, rulesIndex + 1, filesIndex);
         List<String> files = decodeRange(parts, filesIndex, parts.length);
 
+        int slots = sourceBytes(files) > LARGE_LINT_SOURCE_BYTES ? JAVAC_SLOTS : 1;
         LintRunner.Result result;
-        synchronized (COMPILE_LOCK) {
-            result = LintRunner.run(COMPILER, options, rules, files);
+        try {
+            result = lintWithin(slots, options, rules, files);
+        } catch (OutOfMemoryError sharedHeapExhausted) {
+            if (slots == JAVAC_SLOTS) {
+                throw sharedHeapExhausted;
+            }
+            result = lintWithin(JAVAC_SLOTS, options, rules, files);
         }
 
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
         String status = result.ok() ? "OK" : "ERR";
         return status + " " + elapsedMs + " " + encode(LintDiagnostic.toJsonArray(result.diagnostics()));
+    }
+
+    private static LintRunner.Result lintWithin(int slots, List<String> options, List<String> rules, List<String> files) {
+        FREE_JAVAC_SLOTS.acquireUninterruptibly(slots);
+        try {
+            return LintRunner.run(COMPILER, options, rules, files);
+        } finally {
+            FREE_JAVAC_SLOTS.release(slots);
+        }
+    }
+
+    private static long sourceBytes(List<String> files) {
+        long total = 0;
+        for (String file : files) {
+            total += new File(file).length();
+        }
+        return total;
     }
 
     private static List<String> decodeRange(String[] parts, int from, int to) {
