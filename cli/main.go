@@ -106,7 +106,9 @@ var commandHelp = []commandDoc{
 	{"run", "[flags] [file.java|app.jar|dir] [args...]", "Run a Java source file, executable JAR, or project (default: current directory). Arguments after the target go to main.", `moka run Hello.java world
   moka run app.jar world`},
 	{"build", "[flags] [file.java|dir]", "Build a self-contained JAR from a file or project (default: current directory).", "moka build -o app.jar ."},
-	{"test", "[flags] [dir]", "Run tests in src/test with assertions enabled. Use non-private void test*() methods or JUnit 5.", "moka test --filter EchoTest#testEcho --json"},
+	{"test", "[flags] [dir]", `Run tests in src/test with assertions enabled. Use non-private void test*() methods or JUnit 5.
+void test*() tests run at the same time on threads, one per processor. Tests that share state need --threads 1, or threads = 1 under [test] in moka.toml.`, `moka test --filter EchoTest#testEcho --json
+  moka test --threads 1`},
 	{"lint", "[flags] [file.java|dir]", "Check a Java file, or src/main and src/test of a project (default: current directory).", "moka lint --file src/main/Main.java --json"},
 	{"new", "[flags] <path>", "Create a project in a new directory.", quickstart},
 	{"init", "[flags] [path]", "Initialize an existing directory (default: current directory).", "moka init ."},

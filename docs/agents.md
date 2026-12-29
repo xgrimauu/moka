@@ -158,7 +158,9 @@ class EchoTest {
 }
 ```
 
-`moka test` discovers `testEcho` and enables assertions. After it passes, start the service:
+`moka test` discovers `testEcho` and enables assertions. It runs `void test*()` tests at the same time on threads, and two methods of one class can overlap. Keep state in the test instance, never in static fields, and do not swap `System.out` or `System.err`, set system properties, or use fixed file names and ports. For a suite that cannot follow this, set `threads = 1` under `[test]` in `moka.toml`.
+
+After it passes, start the service:
 
 ```sh
 moka test && moka run

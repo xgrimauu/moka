@@ -403,7 +403,7 @@ func TestCLICommandHelp(t *testing.T) {
 		{"run", "[flags] [file.java|app.jar|dir] [args...]", []string{"moka run Hello.java world", "moka run app.jar", "--jvm-arg", "--main"}},
 		{"setup", "[--offline]", []string{"MOKA_JAVA_HOME", "--offline"}},
 		{"build", "[flags] [file.java|dir]", []string{"moka build -o", "-o <path>", "--release"}},
-		{"test", "[flags] [dir]", []string{"src/test", "void test*()", "moka test --filter", "--json", "--timing"}},
+		{"test", "[flags] [dir]", []string{"src/test", "void test*()", "moka test --filter", "--json", "--threads <N>", "--timing"}},
 		{"lint", "[flags] [file.java|dir]", []string{"moka lint --file", "--strict"}},
 		{"new", "[flags] <path>", []string{"moka new hello && moka run hello", "--java", "--org"}},
 		{"init", "[flags] [path]", []string{"existing directory", "moka init .", "--name"}},
