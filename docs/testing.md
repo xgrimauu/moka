@@ -35,14 +35,31 @@ Use Java's built-in `assert` keyword or throw any exception on failure. `moka te
 - The method name must start with `test`, take zero arguments, return `void`, and not be `private`, `abstract`, `synthetic`, or a bridge method.
 - Package-private test classes and package-private test methods work the same way as `public` ones.
 - Instance test methods require a non-private no-argument constructor. Static test methods work without one.
-- Classes run in deterministic alphabetical order by full class name.
+- Results are listed in deterministic alphabetical order by full class name, whatever order the tests finish in.
+
+## Tests run at the same time
+
+`moka test` runs `void test*()` tests on threads inside the one test JVM: one thread per processor the JVM reports, and never more threads than tests. Each test still gets a new instance of its class. Two methods of the same class can run at the same time.
+
+Tests share everything outside that instance: static fields, `System.out` and `System.err`, system properties, the working directory, files and ports. A test that swaps `System.err`, sets a system property, writes a fixed file name or binds a fixed port can break a test running next to it. Keep state in instance fields, write to a temporary directory and bind port 0.
+
+Results print in the same order as on one thread, each line as soon as every test before it has finished. Lines a test prints itself are not held back, so they can interleave with those of other tests.
+
+To run one test at a time on the main thread, pass `--threads 1`, or set it for every run of the project in `moka.toml`:
+
+```toml
+[test]
+threads = 1
+```
+
+`--threads <N>` wins over `moka.toml`. `[test] threads` applies only to the project you test, never through a dependency's `moka.toml`. JUnit 5 suites are not affected: JUnit has its own switch in `junit-platform.properties`.
 
 ## How `moka test` works under the hood
 
 1. `moka test` compiles `src/main` through the normal build cache first, then compiles `src/test` against the main classes, production dependencies, test dependencies, and annotation processors inside the warm `MokaWorker`. Editing a test file skips recompiling `src/main`.
 2. After `src/test` compiles, `moka` parses the emitted `.class` files directly in Go to find matching `void test*()` methods. There is no classpath scanner and no reflection lookup at test startup.
 3. `moka` generates `__MokaTestRunner.java` plus one small `__MokaTestBridge.java` in each test package so package-private test classes and methods are invoked with plain Java calls. The generated runner compiles into its own cache entry, so editing test method bodies or passing a different `--filter` reuses the cached runner bytecode.
-4. `moka` launches a fresh `java -ea` process for every run so static fields, system properties, and threads start clean.
+4. `moka` launches one fresh `java -ea` process for every run so static fields and system properties start clean. Inside it, `void test*()` tests [run on threads](#tests-run-at-the-same-time), each on a new instance of its class.
 
 ## Test-only dependencies and resources
 
@@ -84,6 +101,7 @@ Run the whole suite or filter by substring against `ClassName#methodName` or `Cl
 moka test
 moka test --filter RouterTest
 moka test --filter RouterTest#testExactRouteMatches
+moka test --threads 1
 moka test --timing
 ```
 
@@ -92,11 +110,13 @@ If `--filter` matches zero tests, `moka test` prints an error and exits with cod
 Normal output prints one line per test plus a summary:
 
 ```text
-PASS http.RouterTest#testExactRouteMatches (1.4ms)
-PASS http.RouterTest#testStaticMethodAlsoRuns (0.08ms)
+PASS http.RouterTest#testExactRouteMatches (1.0ms)
+PASS http.RouterTest#testStaticMethodAlsoRuns (0.41ms)
 
-2 passed, 0 failed (1.5ms)
+2 passed, 0 failed (3.7ms)
 ```
+
+The time on a test's line is that test's own. The time on the summary line is how long the whole run took on the clock, so with tests on threads it is not the sum of the lines above.
 
 When a test fails, `moka test` prints the exception type and message, up to 12 stack frames with internal `__MokaTestRunner` and `__MokaTestBridge` frames stripped, and the immediate `Caused by` line if present. The command exits with code 1.
 
@@ -112,19 +132,19 @@ moka test --json
 {
   "passed": 1,
   "failed": 1,
-  "duration_ms": 2.14,
+  "duration_ms": 4.14,
   "tests": [
     {
       "class": "http.RouterTest",
       "method": "testExactRouteMatches",
       "status": "pass",
-      "duration_ms": 1.40
+      "duration_ms": 1.00
     },
     {
       "class": "http.RouterTest",
       "method": "testBrokenCase",
       "status": "fail",
-      "duration_ms": 0.74,
+      "duration_ms": 1.02,
       "error": "java.lang.AssertionError: expected 200",
       "location": "RouterTest.java:18",
       "stack": [
@@ -135,7 +155,7 @@ moka test --json
 }
 ```
 
-In `--json` mode, `moka` redirects `System.out` from test code to `System.err` so standard output stays valid JSON even when a test prints logs.
+The top-level `duration_ms` is the wall time of the run; each test keeps its own time. In `--json` mode, `moka` redirects `System.out` from test code to `System.err` so standard output stays valid JSON even when a test prints logs.
 
 ## All `moka test` flags
 
@@ -143,6 +163,7 @@ In `--json` mode, `moka` redirects `System.out` from test code to `System.err` s
 | --- | --- |
 | `--filter <pattern>` | Run only tests whose `Class#method` or `Class.method` contains `<pattern>` |
 | `--json` | Emit structured JSON results to standard output |
+| `--threads <N>` | Run `void test*()` tests on `<N>` threads instead of `[test] threads` in `moka.toml` or one per processor; `1` runs them one after another |
 | `--timing` | Print `deps`, `main`, `test`, `runner`, `run`, and `total` timings to standard error |
 | `--jvm-arg <arg>` | Pass an extra flag to the test JVM, repeatable |
 | `--release <N>` | Override the target Java release |

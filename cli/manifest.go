@@ -24,6 +24,7 @@ const (
 )
 
 type TestConfig struct {
+	Threads      *int              `toml:"threads,omitempty"`
 	Dependencies map[string]string `toml:"dependencies,omitempty"`
 	Maven        map[string]string `toml:"maven,omitempty"`
 }
@@ -98,6 +99,9 @@ func loadManifest(projectDir string) (*Manifest, bool, error) {
 	}
 	if err := validateLintConfig(&manifest); err != nil {
 		return nil, true, fmt.Errorf("invalid %s: %w", path, err)
+	}
+	if threads := manifest.Test.Threads; threads != nil && *threads < 1 {
+		return nil, true, fmt.Errorf("invalid %s: [test] threads = %d: %s", path, *threads, invalidThreadCount)
 	}
 	return &manifest, true, nil
 }

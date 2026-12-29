@@ -146,6 +146,10 @@ main = "Main"
 [dependencies]
 moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
 
+# Threads for void test*() tests: one per processor by default, 1 runs them one after another
+[test]
+threads = 4
+
 # Test-only source dependencies: excluded from moka run and fat JARs; moka lint sees them from src/test only
 [test.dependencies]
 moka-arch = "github.com/xgrimauu/moka-arch@v0.2.0"
@@ -175,12 +179,14 @@ Every remote dependency is pinned by commit or URL and SHA-256 in `moka.lock`. `
 
 `native-access = true` is off by default. It starts `moka run` and `moka test` with `--enable-native-access=ALL-UNNAMED` and writes `Enable-Native-Access: ALL-UNNAMED` into the manifest of the JAR `moka build` writes, so `java -jar` needs no flag either. Set it when a dependency such as `org.xerial:sqlite-jdbc` loads native code and the JDK prints `WARNING: A restricted method`. It applies only to the project you run, test or build, never through a dependency's `moka.toml`.
 
+`[test] threads` is the number of threads `moka test` runs `void test*()` tests on. Leave it out to get one per processor. Set `threads = 1` when tests share static state, files or ports. `moka test --threads <N>` wins over it, and it applies only to the project you test, never through a dependency's `moka.toml`.
+
 ## How it stays fast
 
 - Native startup and hashing happen in Go. Cache keys hash sources, compiler flags, dependencies, and the JDK `release` file with SHA-256. Only setup runs `javac -version`.
 - Compilation and linting run inside a small persistent Java worker over a Unix domain socket, capped at 128 megabytes of heap with automatic idle shutdown. You never pay cold `javac` startup on every edit.
 - Incremental compilation hashes each class's public bytecode ABI and tracks class dependencies in Go. Method-body edits recompile only the edited file, while public signature changes recompile only affected dependents.
-- `moka test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in a fresh `java -ea` process. See [docs/testing.md](docs/testing.md).
+- `moka test` scans compiled `src/test` bytecode in Go for `void test*()` methods and JUnit 5 annotations, generates or reuses a cached runner, and runs tests in one fresh `java -ea` process, with `void test*()` tests on one thread per processor. See [docs/testing.md](docs/testing.md).
 - `moka lint` combines `javac -Xlint` warnings with Java abstract syntax tree rules written against `jdk.compiler` inside the same warm worker. It checks `src/main` and `src/test` with the same `[lint]` levels.
 - `moka build` outputs one deterministic, self-contained executable fat JAR by default.
 
@@ -252,6 +258,7 @@ Test and lint:
 moka test
 moka test --filter RouterTest#testGet
 moka test --json
+moka test --threads 1
 moka test --timing
 moka lint
 moka lint --file src/main/Main.java

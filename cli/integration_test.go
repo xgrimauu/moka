@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1950,4 +1952,277 @@ class BrokenTest {
 	if code != 1 || strings.Count(stdout, "src/test/BrokenTest.java:") != 4 || strings.Count(stdout, "\n") != 4 {
 		t.Fatalf("expected the 4 BrokenTest findings in a project with only src/test, code=%d out=%q err=%q", code, stdout, stderr)
 	}
+}
+
+func TestIntegrationTestThreads(t *testing.T) {
+	cacheDir := t.TempDir()
+	const manifest = "name = \"threads\"\njava = 25\n"
+	const overlapTest = `package threads;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+class OverlapTest {
+    private static final CountDownLatch BOTH_RUNNING = new CountDownLatch(2);
+
+    void testFirst() throws InterruptedException {
+        meetTheOther();
+    }
+
+    void testSecond() throws InterruptedException {
+        meetTheOther();
+    }
+
+    private static void meetTheOther() throws InterruptedException {
+        BOTH_RUNNING.countDown();
+        assert BOTH_RUNNING.await(10, TimeUnit.SECONDS) : "the other test did not start while this one ran";
+    }
+}
+`
+	const aloneTest = `package threads;
+
+import java.util.concurrent.atomic.AtomicInteger;
+
+class AloneTest {
+    private static final AtomicInteger RUNNING = new AtomicInteger();
+
+    void testOne() throws InterruptedException {
+        runAlone();
+    }
+
+    void testTwo() throws InterruptedException {
+        runAlone();
+    }
+
+    void testThree() throws InterruptedException {
+        runAlone();
+    }
+
+    private static void runAlone() throws InterruptedException {
+        String thread = Thread.currentThread().getName();
+        assert thread.equals("main") : "ran on thread " + thread;
+        assert RUNNING.incrementAndGet() == 1 : "another test is running";
+        Thread.sleep(50);
+        RUNNING.decrementAndGet();
+    }
+}
+`
+	project := func(t *testing.T, manifest string, sources map[string]string) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeJavaFile(t, dir, "moka.toml", manifest)
+		for relPath, source := range sources {
+			writeJavaFile(t, dir, relPath, source)
+		}
+		return dir
+	}
+	expectAllPass := func(t *testing.T, summary string, args ...string) {
+		t.Helper()
+		code, stdout, stderr := execCLI(t, cacheDir, "", append([]string{"test"}, args...)...)
+		if code != 0 || !strings.Contains(stdout, summary) {
+			t.Fatalf("moka test %v: expected %q, got code=%d out=%q err=%q", args, summary, code, stdout, stderr)
+		}
+	}
+	hasTwoProcessors := runtime.NumCPU() >= 2
+
+	t.Run("tests overlap", func(t *testing.T) {
+		dir := project(t, manifest, map[string]string{"src/test/threads/OverlapTest.java": overlapTest})
+		if hasTwoProcessors {
+			expectAllPass(t, "2 passed, 0 failed", dir)
+		}
+		expectAllPass(t, "2 passed, 0 failed", dir, "--threads", "2")
+	})
+
+	t.Run("one thread is one thread", func(t *testing.T) {
+		dir := project(t, manifest+"\n[test]\nthreads = 1\n", map[string]string{"src/test/threads/AloneTest.java": aloneTest})
+		expectAllPass(t, "3 passed, 0 failed", dir)
+		writeJavaFile(t, dir, "moka.toml", manifest)
+		expectAllPass(t, "3 passed, 0 failed", dir, "--threads", "1")
+		expectAllPass(t, "1 passed, 0 failed", dir, "--filter", "AloneTest#testOne")
+	})
+
+	t.Run("the flag beats moka.toml", func(t *testing.T) {
+		overlapDir := project(t, manifest+"\n[test]\nthreads = 1\n", map[string]string{"src/test/threads/OverlapTest.java": overlapTest})
+		expectAllPass(t, "2 passed, 0 failed", overlapDir, "--threads", "2")
+		aloneDir := project(t, manifest+"\n[test]\nthreads = 2\n", map[string]string{"src/test/threads/AloneTest.java": aloneTest})
+		expectAllPass(t, "3 passed, 0 failed", aloneDir, "--threads", "1")
+
+		if hasTwoProcessors {
+			libDir := project(t, "name = \"lib\"\njava = 25\n\n[test]\nthreads = 1\n", map[string]string{"src/main/lib/Lib.java": "package lib;\n\npublic final class Lib {}\n"})
+			dependentDir := project(t, manifest+"\n[dependencies]\nlib = "+strconv.Quote(libDir)+"\n", map[string]string{"src/test/threads/OverlapTest.java": overlapTest})
+			expectAllPass(t, "2 passed, 0 failed", dependentDir)
+		}
+	})
+
+	t.Run("order and format", func(t *testing.T) {
+		dir := project(t, manifest, map[string]string{"src/test/order/SequenceTest.java": `package order;
+
+import java.io.IOException;
+
+class SequenceTest {
+    void testSlowFirst() throws InterruptedException {
+        Thread.sleep(400);
+    }
+
+    void testQuick() {
+    }
+
+    void testBroken() {
+        throw new IllegalStateException("broken on purpose", new IOException("root cause"));
+    }
+
+    void testAfterBroken() {
+    }
+}
+`, "src/test/LastTest.java": `class LastTest {
+    void testLast() {
+    }
+}
+`})
+		times := regexp.MustCompile(`\d+\.\d+ms`)
+		runWith := func(threads string) (string, testJSONReport) {
+			t.Helper()
+			code, plain, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", threads)
+			if code != 1 {
+				t.Fatalf("--threads %s: expected exit 1, got code=%d out=%q err=%q", threads, code, plain, stderr)
+			}
+			code, rawJSON, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", threads, "--json")
+			var report testJSONReport
+			if err := json.Unmarshal([]byte(rawJSON), &report); err != nil || code != 1 {
+				t.Fatalf("--threads %s --json: code=%d decode=%v out=%q err=%q", threads, code, err, rawJSON, stderr)
+			}
+			report.DurationMs = 0
+			for i := range report.Tests {
+				report.Tests[i].DurationMs = 0
+			}
+			return times.ReplaceAllString(plain, "Tms"), report
+		}
+		onePlain, oneJSON := runWith("1")
+		fourPlain, fourJSON := runWith("4")
+		expectedPlain := `PASS LastTest#testLast (Tms)
+PASS order.SequenceTest#testSlowFirst (Tms)
+PASS order.SequenceTest#testQuick (Tms)
+FAIL order.SequenceTest#testBroken (Tms): java.lang.IllegalStateException: broken on purpose
+    at order.SequenceTest.testBroken(SequenceTest.java:14)
+    Caused by: java.io.IOException: root cause
+PASS order.SequenceTest#testAfterBroken (Tms)
+
+4 passed, 1 failed (Tms)
+`
+		if onePlain != expectedPlain || fourPlain != expectedPlain {
+			t.Fatalf("plain output differs from the expected one.\n--threads 1:\n%s\n--threads 4:\n%s", onePlain, fourPlain)
+		}
+		if !reflect.DeepEqual(oneJSON, fourJSON) || len(fourJSON.Tests) != 5 || fourJSON.Tests[3].Location != "SequenceTest.java:14" {
+			t.Fatalf("--json differs between --threads 1 and --threads 4:\n%+v\n%+v", oneJSON, fourJSON)
+		}
+	})
+
+	t.Run("a failing static initializer leaves other classes intact", func(t *testing.T) {
+		dir := project(t, manifest, map[string]string{"src/test/init/BrokenInitTest.java": `package init;
+
+class BrokenInitTest {
+    private static final int VALUE = Integer.parseInt("not a number");
+
+    void testOne() {
+        assert VALUE == 0;
+    }
+
+    void testTwo() {
+        assert VALUE == 0;
+    }
+}
+`, "src/test/init/HealthyTest.java": `package init;
+
+class HealthyTest {
+    void testOne() {
+    }
+
+    void testTwo() {
+    }
+}
+`})
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", "4")
+		if code != 1 {
+			t.Fatalf("expected exit 1, got code=%d out=%q err=%q", code, stdout, stderr)
+		}
+		for _, expected := range []string{
+			"FAIL init.BrokenInitTest#testOne",
+			"FAIL init.BrokenInitTest#testTwo",
+			"java.lang.ExceptionInInitializerError",
+			"PASS init.HealthyTest#testOne",
+			"PASS init.HealthyTest#testTwo",
+			"2 passed, 2 failed",
+		} {
+			if !strings.Contains(stdout, expected) {
+				t.Fatalf("missing %q in:\n%s", expected, stdout)
+			}
+		}
+	})
+
+	t.Run("refused values", func(t *testing.T) {
+		const doesNotCompile = "class NeverCompiledTest {\n"
+		dir := project(t, manifest, map[string]string{"src/test/NeverCompiledTest.java": doesNotCompile})
+		for _, value := range []string{"0", "x", "-1", "1.5"} {
+			code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", value)
+			if code != 2 || !strings.Contains(stderr, strconv.Quote(value)+" for flag -threads: must be a whole number of 1 or more") || strings.Contains(stderr, "NeverCompiledTest") {
+				t.Fatalf("--threads %s: code=%d out=%q err=%q", value, code, stdout, stderr)
+			}
+		}
+		for _, value := range []string{"0", "-2"} {
+			writeJavaFile(t, dir, "moka.toml", manifest+"\n[test]\nthreads = "+value+"\n")
+			code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir)
+			if code != 1 || !strings.Contains(stderr, "[test] threads = "+value+": must be a whole number of 1 or more") || strings.Contains(stderr, "NeverCompiledTest") {
+				t.Fatalf("[test] threads = %s: code=%d out=%q err=%q", value, code, stdout, stderr)
+			}
+		}
+	})
+
+	t.Run("the top-level time is wall time", func(t *testing.T) {
+		dir := project(t, manifest, map[string]string{"src/test/SleepTest.java": `class SleepTest {
+    void testOne() throws InterruptedException {
+        Thread.sleep(300);
+    }
+
+    void testTwo() throws InterruptedException {
+        Thread.sleep(300);
+    }
+
+    void testThree() throws InterruptedException {
+        Thread.sleep(300);
+    }
+
+    void testFour() throws InterruptedException {
+        Thread.sleep(300);
+    }
+}
+`})
+		runs := [][]string{{"test", dir, "--json", "--threads", "4"}}
+		if runtime.NumCPU() >= 4 {
+			runs = append([][]string{{"test", dir, "--json"}}, runs...)
+		}
+		for _, args := range runs {
+			code, stdout, stderr := execCLI(t, cacheDir, "", args...)
+			var report testJSONReport
+			if err := json.Unmarshal([]byte(stdout), &report); err != nil || code != 0 || report.Passed != 4 {
+				t.Fatalf("%v: code=%d decode=%v out=%q err=%q", args, code, err, stdout, stderr)
+			}
+			for _, test := range report.Tests {
+				if test.DurationMs < 300 {
+					t.Fatalf("%v: %s slept 300 ms but reports %.2f ms", args, test.Method, test.DurationMs)
+				}
+			}
+			if report.DurationMs < 300 || report.DurationMs > 900 {
+				t.Fatalf("%v: four 300 ms tests on 4 threads should report 300 to 900 ms of wall time, got %.2f ms", args, report.DurationMs)
+			}
+		}
+
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", "4")
+		summary := regexp.MustCompile(`4 passed, 0 failed \((\d+\.\d+)ms\)`).FindStringSubmatch(stdout)
+		if code != 0 || summary == nil {
+			t.Fatalf("plain: code=%d out=%q err=%q", code, stdout, stderr)
+		}
+		if wallMs, _ := strconv.ParseFloat(summary[1], 64); wallMs < 300 || wallMs > 900 {
+			t.Fatalf("four 300 ms tests on 4 threads should report 300 to 900 ms of wall time, got %q", summary[0])
+		}
+	})
 }

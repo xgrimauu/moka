@@ -3,21 +3,43 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const testRunnerCacheScope = "scope:test-runner-v1"
 
+const invalidThreadCount = "must be a whole number of 1 or more"
+
+type threadCountFlag int
+
+func (count *threadCountFlag) String() string {
+	if *count == 0 {
+		return ""
+	}
+	return strconv.Itoa(int(*count))
+}
+
+func (count *threadCountFlag) Set(value string) error {
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 1 {
+		return errors.New(invalidThreadCount)
+	}
+	*count = threadCountFlag(parsed)
+	return nil
+}
+
 func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	totalStart := time.Now()
-	reordered := reorderFlags(args, "filter", "release", "jvm-arg")
+	reordered := reorderFlags(args, "filter", "release", "jvm-arg", "threads")
 
 	flagSet := commandFlags("test", stderr)
 
@@ -26,8 +48,10 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var asJSON bool
 	var showTiming bool
 	var jvmArgs stringSliceFlag
+	var threads threadCountFlag
 
 	flagSet.StringVar(&filter, "filter", "", "match a `substring` of Class, method, or Class#method")
+	flagSet.Var(&threads, "threads", "run void test*() tests on `N` threads (default: [test] threads in moka.toml, or one per processor)")
 	flagSet.BoolVar(&asJSON, "json", false, "output test results as JSON")
 	flagSet.StringVar(&compileOptions.Release, "release", "", "target Java release `version`")
 	flagSet.BoolVar(&compileOptions.EnablePreview, "enable-preview", false, "enable preview features")
@@ -77,6 +101,9 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if manifest != nil && manifest.NativeAccess {
 		jvmArgs = append(jvmArgs, enableNativeAccessArg)
+	}
+	if threads == 0 && manifest != nil && manifest.Test.Threads != nil {
+		threads = threadCountFlag(*manifest.Test.Threads)
 	}
 
 	mainSources, label, hasMain, err := collectMainSourcesIfPresent(projectDir)
@@ -222,7 +249,11 @@ func cmdTest(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if mergeJSON {
 			targetStdout = &plainOutBuf
 		}
-		if !runRunner("moka-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__MokaTestRunner", nil, targetStdout) {
+		var extraArgs []string
+		if threads > 0 {
+			extraArgs = []string{"--threads", threads.String()}
+		}
+		if !runRunner("moka-test-runner", generateTestRunnerSources(plainTests), runnerInputs, "__MokaTestRunner", extraArgs, targetStdout) {
 			return 1
 		}
 	}
@@ -418,11 +449,60 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         final java.lang.String className;
         final java.lang.String methodName;
         final __MokaAction action;
+        long elapsedNanos;
+        java.lang.Throwable failure;
+        boolean finished;
 
         __MokaCase(java.lang.String className, java.lang.String methodName, __MokaAction action) {
             this.className = className;
             this.methodName = methodName;
             this.action = action;
+        }
+
+        void run() {
+            long start = java.lang.System.nanoTime();
+            java.lang.Throwable caught = null;
+            try {
+                action.run();
+            } catch (java.lang.Throwable thrown) {
+                caught = thrown;
+            }
+            long elapsed = java.lang.System.nanoTime() - start;
+            synchronized (this) {
+                elapsedNanos = elapsed;
+                failure = caught;
+                finished = true;
+                notifyAll();
+            }
+        }
+
+        synchronized void await() throws java.lang.InterruptedException {
+            while (!finished) {
+                wait();
+            }
+        }
+    }
+
+    private static final class __MokaWorker extends java.lang.Thread {
+        private final java.util.Iterator<__MokaCase> remaining;
+
+        __MokaWorker(java.lang.String name, java.util.Iterator<__MokaCase> remaining) {
+            super(name);
+            this.remaining = remaining;
+        }
+
+        @java.lang.Override
+        public void run() {
+            while (true) {
+                __MokaCase testCase;
+                synchronized (remaining) {
+                    if (!remaining.hasNext()) {
+                        return;
+                    }
+                    testCase = remaining.next();
+                }
+                testCase.run();
+            }
         }
     }
 
@@ -441,18 +521,27 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 	runnerBuilder.WriteString(`        return __mokaList;
     }
 
-    public static void main(java.lang.String[] args) {
+    public static void main(java.lang.String[] args) throws java.lang.InterruptedException {
         boolean asJson = false;
         java.lang.String filter = "";
+        int threads = java.lang.Runtime.getRuntime().availableProcessors();
         for (int i = 0; i < args.length; i++) {
             if ("--json".equals(args[i])) {
                 asJson = true;
             } else if ("--filter".equals(args[i]) && i + 1 < args.length) {
                 filter = args[++i];
+            } else if ("--threads".equals(args[i]) && i + 1 < args.length) {
+                threads = java.lang.Integer.parseInt(args[++i]);
             }
         }
 
-        java.util.List<__MokaCase> cases = __mokaCases();
+        java.util.List<__MokaCase> cases = new java.util.ArrayList<__MokaCase>();
+        for (__MokaCase testCase : __mokaCases()) {
+            if (matchesFilter(testCase.className, testCase.methodName, filter)) {
+                cases.add(testCase);
+            }
+        }
+        threads = java.lang.Math.min(threads, cases.size());
         java.io.PrintStream output = java.lang.System.out;
         if (asJson) {
             java.lang.System.setOut(java.lang.System.err);
@@ -461,22 +550,24 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         java.util.List<__MokaResult> results = new java.util.ArrayList<__MokaResult>();
         int passed = 0;
         int failed = 0;
-        long totalTestNanos = 0L;
+        long runStart = java.lang.System.nanoTime();
+
+        if (threads > 1) {
+            java.util.Iterator<__MokaCase> remaining = cases.iterator();
+            for (int i = 1; i <= threads; i++) {
+                new __MokaWorker("moka-test-" + i, remaining).start();
+            }
+        }
 
         for (int i = 0; i < cases.size(); i++) {
             __MokaCase testCase = cases.get(i);
-            if (!matchesFilter(testCase.className, testCase.methodName, filter)) {
-                continue;
+            if (threads > 1) {
+                testCase.await();
+            } else {
+                testCase.run();
             }
-            long start = java.lang.System.nanoTime();
-            java.lang.Throwable caught = null;
-            try {
-                testCase.action.run();
-            } catch (java.lang.Throwable failure) {
-                caught = failure;
-            }
-            long elapsed = java.lang.System.nanoTime() - start;
-            totalTestNanos += elapsed;
+            long elapsed = testCase.elapsedNanos;
+            java.lang.Throwable caught = testCase.failure;
 
             if (caught == null) {
                 passed++;
@@ -496,7 +587,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
         }
 
-        printSummary(output, asJson, passed, failed, 0, totalTestNanos, results);
+        printSummary(output, asJson, passed, failed, 0, java.lang.System.nanoTime() - runStart, results);
         if (failed > 0) {
             java.lang.System.exit(1);
         }
@@ -651,12 +742,15 @@ const testRunnerReportJava = `
     }
 
     private static java.lang.String formatMs(long nanos) {
+        java.lang.StringBuilder text = new java.lang.StringBuilder();
         if (nanos < 1000000L) {
             long hundredths = (nanos + 5000L) / 10000L;
-            return (hundredths / 100L) + "." + twoDigits(hundredths % 100L) + "ms";
+            text.append(hundredths / 100L).append('.').append(twoDigits(hundredths % 100L));
+        } else {
+            long tenths = (nanos + 50000L) / 100000L;
+            text.append(tenths / 10L).append('.').append(tenths % 10L);
         }
-        long tenths = (nanos + 50000L) / 100000L;
-        return (tenths / 10L) + "." + (tenths % 10L) + "ms";
+        return text.append("ms").toString();
     }
 
     private static java.lang.String formatDecimal2(long nanos) {
