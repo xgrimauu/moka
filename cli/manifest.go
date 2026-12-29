@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -100,7 +101,7 @@ func loadManifest(projectDir string) (*Manifest, bool, error) {
 	if err := validateLintConfig(&manifest); err != nil {
 		return nil, true, fmt.Errorf("invalid %s: %w", path, err)
 	}
-	if threads := manifest.Test.Threads; threads != nil && *threads < 1 {
+	if threads := manifest.Test.Threads; threads != nil && (*threads < 1 || *threads > math.MaxInt32) {
 		return nil, true, fmt.Errorf("invalid %s: [test] threads = %d: %s", path, *threads, invalidThreadCount)
 	}
 	return &manifest, true, nil

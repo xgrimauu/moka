@@ -43,7 +43,7 @@ Use Java's built-in `assert` keyword or throw any exception on failure. `moka te
 
 Tests share everything outside that instance: static fields, `System.out` and `System.err`, system properties, the working directory, files and ports. A test that swaps `System.err`, sets a system property, writes a fixed file name or binds a fixed port can break a test running next to it. Keep state in instance fields, write to a temporary directory and bind port 0.
 
-Results print in the same order as on one thread, each line as soon as every test before it has finished. Lines a test prints itself are not held back, so they can interleave with those of other tests.
+Results print in the same order as on one thread, each line as soon as every test before it has finished. Lines a test prints itself are not held back, so they can interleave with those of other tests. A run that hangs before its first line usually means two test classes whose static initializers read each other: try `--threads 1`.
 
 To run one test at a time on the main thread, pass `--threads 1`, or set it for every run of the project in `moka.toml`:
 
@@ -52,7 +52,7 @@ To run one test at a time on the main thread, pass `--threads 1`, or set it for 
 threads = 1
 ```
 
-`--threads <N>` wins over `moka.toml`. `[test] threads` applies only to the project you test, never through a dependency's `moka.toml`. JUnit 5 suites are not affected: JUnit has its own switch in `junit-platform.properties`.
+`--threads <N>` wins over `moka.toml`. `[test] threads` applies only to the project you test, never through a dependency's `moka.toml`. JUnit 5 suites are not affected: JUnit has its own switch in `src/test/resources/junit-platform.properties`.
 
 ## How `moka test` works under the hood
 
@@ -110,13 +110,13 @@ If `--filter` matches zero tests, `moka test` prints an error and exits with cod
 Normal output prints one line per test plus a summary:
 
 ```text
-PASS http.RouterTest#testExactRouteMatches (1.0ms)
-PASS http.RouterTest#testStaticMethodAlsoRuns (0.41ms)
+PASS http.RouterTest#testExactRouteMatches (2.3ms)
+PASS http.RouterTest#testStaticMethodAlsoRuns (0.84ms)
 
-2 passed, 0 failed (3.7ms)
+2 passed, 0 failed (2.3ms)
 ```
 
-The time on a test's line is that test's own. The time on the summary line is how long the whole run took on the clock, so with tests on threads it is not the sum of the lines above.
+The time on a test's line is that test's own. For `void test*()` tests the time on the summary line runs from the start of the first test to the end of the last one, so with tests on threads it is not the sum of the lines above. On one thread, and for JUnit 5 tests, it is the sum.
 
 When a test fails, `moka test` prints the exception type and message, up to 12 stack frames with internal `__MokaTestRunner` and `__MokaTestBridge` frames stripped, and the immediate `Caused by` line if present. The command exits with code 1.
 
@@ -132,30 +132,28 @@ moka test --json
 {
   "passed": 1,
   "failed": 1,
-  "duration_ms": 4.14,
+  "duration_ms": 2.70,
   "tests": [
     {
       "class": "http.RouterTest",
       "method": "testExactRouteMatches",
       "status": "pass",
-      "duration_ms": 1.00
+      "duration_ms": 2.24
     },
     {
       "class": "http.RouterTest",
       "method": "testBrokenCase",
       "status": "fail",
-      "duration_ms": 1.02,
+      "duration_ms": 2.67,
       "error": "java.lang.AssertionError: expected 200",
-      "location": "RouterTest.java:18",
-      "stack": [
-        "http.RouterTest.testBrokenCase(RouterTest.java:18)"
-      ]
+      "location": "RouterTest.java:17",
+      "stack": ["http.RouterTest.testBrokenCase(RouterTest.java:17)"]
     }
   ]
 }
 ```
 
-The top-level `duration_ms` is the wall time of the run; each test keeps its own time. In `--json` mode, `moka` redirects `System.out` from test code to `System.err` so standard output stays valid JSON even when a test prints logs.
+The top-level `duration_ms` is the time of the summary line: for `void test*()` tests on threads, from the start of the first test to the end of the last one; JUnit 5 tests add the sum of their times. Each test keeps its own time. In `--json` mode, `moka` redirects `System.out` from test code to `System.err` so standard output stays valid JSON even when a test prints logs.
 
 ## All `moka test` flags
 

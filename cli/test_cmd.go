@@ -17,7 +17,7 @@ import (
 
 const testRunnerCacheScope = "scope:test-runner-v1"
 
-const invalidThreadCount = "must be a whole number of 1 or more"
+const invalidThreadCount = "must be a whole number from 1 to 2147483647"
 
 type threadCountFlag int
 
@@ -29,7 +29,7 @@ func (count *threadCountFlag) String() string {
 }
 
 func (count *threadCountFlag) Set(value string) error {
-	parsed, err := strconv.Atoi(value)
+	parsed, err := strconv.ParseInt(value, 10, 32)
 	if err != nil || parsed < 1 {
 		return errors.New(invalidThreadCount)
 	}
@@ -449,6 +449,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         final java.lang.String className;
         final java.lang.String methodName;
         final __MokaAction action;
+        long startNanos;
         long elapsedNanos;
         java.lang.Throwable failure;
         boolean finished;
@@ -469,6 +470,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
             long elapsed = java.lang.System.nanoTime() - start;
             synchronized (this) {
+                startNanos = start;
                 elapsedNanos = elapsed;
                 failure = caught;
                 finished = true;
@@ -476,9 +478,13 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
         }
 
-        synchronized void await() throws java.lang.InterruptedException {
+        synchronized void await() {
             while (!finished) {
-                wait();
+                try {
+                    wait();
+                } catch (java.lang.InterruptedException interruptedByATest) {
+                    continue;
+                }
             }
         }
     }
@@ -521,7 +527,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
 	runnerBuilder.WriteString(`        return __mokaList;
     }
 
-    public static void main(java.lang.String[] args) throws java.lang.InterruptedException {
+    public static void main(java.lang.String[] args) {
         boolean asJson = false;
         java.lang.String filter = "";
         int threads = java.lang.Runtime.getRuntime().availableProcessors();
@@ -550,7 +556,9 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
         java.util.List<__MokaResult> results = new java.util.ArrayList<__MokaResult>();
         int passed = 0;
         int failed = 0;
-        long runStart = java.lang.System.nanoTime();
+        long testNanos = 0L;
+        long firstStart = java.lang.Long.MAX_VALUE;
+        long lastFinish = java.lang.Long.MIN_VALUE;
 
         if (threads > 1) {
             java.util.Iterator<__MokaCase> remaining = cases.iterator();
@@ -568,6 +576,9 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
             long elapsed = testCase.elapsedNanos;
             java.lang.Throwable caught = testCase.failure;
+            testNanos += elapsed;
+            firstStart = java.lang.Math.min(firstStart, testCase.startNanos);
+            lastFinish = java.lang.Math.max(lastFinish, testCase.startNanos + elapsed);
 
             if (caught == null) {
                 passed++;
@@ -587,7 +598,7 @@ func generateTestRunnerSources(tests []TestMethod) []sourceFile {
             }
         }
 
-        printSummary(output, asJson, passed, failed, 0, java.lang.System.nanoTime() - runStart, results);
+        printSummary(output, asJson, passed, failed, 0, threads > 1 ? lastFinish - firstStart : testNanos, results);
         if (failed > 0) {
             java.lang.System.exit(1);
         }

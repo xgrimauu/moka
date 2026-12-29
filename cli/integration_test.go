@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2162,17 +2163,52 @@ class HealthyTest {
 	t.Run("refused values", func(t *testing.T) {
 		const doesNotCompile = "class NeverCompiledTest {\n"
 		dir := project(t, manifest, map[string]string{"src/test/NeverCompiledTest.java": doesNotCompile})
-		for _, value := range []string{"0", "x", "-1", "1.5"} {
+		const refusal = "must be a whole number from 1 to 2147483647"
+		for _, value := range []string{"0", "x", "-1", "1.5", "2147483648"} {
 			code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", value)
-			if code != 2 || !strings.Contains(stderr, strconv.Quote(value)+" for flag -threads: must be a whole number of 1 or more") || strings.Contains(stderr, "NeverCompiledTest") {
+			if code != 2 || !strings.Contains(stderr, strconv.Quote(value)+" for flag -threads: "+refusal) || strings.Contains(stderr, "NeverCompiledTest") {
 				t.Fatalf("--threads %s: code=%d out=%q err=%q", value, code, stdout, stderr)
 			}
 		}
-		for _, value := range []string{"0", "-2"} {
+		for _, value := range []string{"0", "-2", "3000000000"} {
 			writeJavaFile(t, dir, "moka.toml", manifest+"\n[test]\nthreads = "+value+"\n")
 			code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir)
-			if code != 1 || !strings.Contains(stderr, "[test] threads = "+value+": must be a whole number of 1 or more") || strings.Contains(stderr, "NeverCompiledTest") {
+			if code != 1 || !strings.Contains(stderr, "[test] threads = "+value+": "+refusal) || strings.Contains(stderr, "NeverCompiledTest") {
 				t.Fatalf("[test] threads = %s: code=%d out=%q err=%q", value, code, stdout, stderr)
+			}
+		}
+
+		libDir := project(t, "name = \"lib\"\njava = 25\n\n[test]\nthreads = 0\n", map[string]string{"src/main/lib/Lib.java": "package lib;\n\npublic final class Lib {}\n"})
+		writeJavaFile(t, dir, "moka.toml", manifest+"\n[dependencies]\nlib = "+strconv.Quote(libDir)+"\n")
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir)
+		if code != 1 || !strings.Contains(stderr, filepath.Join(libDir, "moka.toml")+": [test] threads = 0: "+refusal) || strings.Contains(stderr, "NeverCompiledTest") {
+			t.Fatalf("[test] threads = 0 in a dependency: code=%d out=%q err=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("a test that interrupts main keeps the report", func(t *testing.T) {
+		dir := project(t, manifest, map[string]string{"src/test/InterruptTest.java": `class InterruptTest {
+    void testInterruptsMain() {
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().equals("main")) {
+                thread.interrupt();
+            }
+        }
+    }
+
+    void testAfter() throws InterruptedException {
+        Thread.sleep(100);
+    }
+
+    void testLast() throws InterruptedException {
+        Thread.sleep(100);
+    }
+}
+`})
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", "2")
+		for _, expected := range []string{"PASS InterruptTest#testInterruptsMain", "PASS InterruptTest#testAfter", "PASS InterruptTest#testLast", "3 passed, 0 failed"} {
+			if code != 0 || !strings.Contains(stdout, expected) {
+				t.Fatalf("missing %q: code=%d out=%q err=%q", expected, code, stdout, stderr)
 			}
 		}
 	})
@@ -2216,7 +2252,20 @@ class HealthyTest {
 			}
 		}
 
-		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--threads", "4")
+		code, stdout, stderr := execCLI(t, cacheDir, "", "test", dir, "--json", "--threads", "1")
+		var onOneThread testJSONReport
+		if err := json.Unmarshal([]byte(stdout), &onOneThread); err != nil || code != 0 || len(onOneThread.Tests) != 4 {
+			t.Fatalf("--threads 1: code=%d decode=%v out=%q err=%q", code, err, stdout, stderr)
+		}
+		sumMs := 0.0
+		for _, test := range onOneThread.Tests {
+			sumMs += test.DurationMs
+		}
+		if math.Abs(onOneThread.DurationMs-sumMs) > 0.05 {
+			t.Fatalf("on one thread the run took its tests' time, %.2f ms, but reports %.2f ms", sumMs, onOneThread.DurationMs)
+		}
+
+		code, stdout, stderr = execCLI(t, cacheDir, "", "test", dir, "--threads", "4")
 		summary := regexp.MustCompile(`4 passed, 0 failed \((\d+\.\d+)ms\)`).FindStringSubmatch(stdout)
 		if code != 0 || summary == nil {
 			t.Fatalf("plain: code=%d out=%q err=%q", code, stdout, stderr)
