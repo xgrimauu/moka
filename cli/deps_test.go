@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1278,5 +1280,100 @@ func TestMavenExclusionsDoNotBlockUnexcludedPath(t *testing.T) {
 	}
 	if gotLeaf != "com.ex:leaf:2.0.0" {
 		t.Fatalf("expected unexcluded root-b path to upgrade leaf to 2.0.0, got %q", gotLeaf)
+	}
+}
+
+func TestParseGitSpecAcceptsDocumentedForms(t *testing.T) {
+	for spec, want := range map[string]gitDepSpec{
+		"github.com/owner/repo@v1.2.3":                  {URL: "https://github.com/owner/repo.git", Ref: "v1.2.3"},
+		"https://github.com/owner/repo@v1.2.3":          {URL: "https://github.com/owner/repo", Ref: "v1.2.3"},
+		"git@github.com:owner/repo@v1.2.3":              {URL: "git@github.com:owner/repo", Ref: "v1.2.3"},
+		"ssh://git@git.example.com/owner/repo@rel/2.0":  {URL: "ssh://git@git.example.com/owner/repo", Ref: "rel/2.0"},
+		"file:///srv/git/lib.git@0f1e2d3c":              {URL: "file:///srv/git/lib.git", Ref: "0f1e2d3c"},
+		"https://example.com/lib.git@v2.0.0-rc.1+build": {URL: "https://example.com/lib.git", Ref: "v2.0.0-rc.1+build"},
+	} {
+		got, err := parseGitSpec(spec)
+		if err != nil || got != want {
+			t.Errorf("parseGitSpec(%q) = %+v, %v; want %+v", spec, got, err, want)
+		}
+	}
+}
+
+// gitEnablingExt makes the user's Git configuration allow the ext:: transport,
+// which runs the command named in the URL.
+func gitEnablingExt(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.ext.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+}
+
+func TestGitDependencyCannotRunCommands(t *testing.T) {
+	gitEnablingExt(t)
+	root := t.TempDir()
+	marker := filepath.Join(root, "pwned")
+	for _, spec := range []string{
+		"file:///tmp@--upload-pack=touch " + marker + ";#",
+		"--upload-pack=touch " + marker + ";:#://x@v1",
+		"ext::sh -c touch% " + marker + "% #://x@v1",
+	} {
+		appDir := t.TempDir()
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[dependencies]\nx = "+strconv.Quote(spec)+"\n")
+		code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid git dependency") {
+			t.Errorf("moka sync with dependency %q: code=%d err=%q, want a refused git dependency", spec, code, errOut)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("dependency %q ran a command", spec)
+		}
+	}
+}
+
+func TestGitRefusesCommandTransportsWhateverTheUserConfigAllows(t *testing.T) {
+	gitEnablingExt(t)
+	marker := filepath.Join(t.TempDir(), "pwned")
+	if _, _, _, err := fetchGitSource(t.TempDir(), "ext::sh -c touch% "+marker, "v1", "", ""); err == nil {
+		t.Fatal("fetch through ext:: succeeded")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("git ran the ext:: command")
+	}
+}
+
+func TestLockedGitEntryCannotRunCommands(t *testing.T) {
+	gitEnablingExt(t)
+	root := t.TempDir()
+	marker := filepath.Join(root, "pwned")
+	bareRepo := filepath.Join(root, "lib.git")
+	createBareGitDepRepo(t, bareRepo, map[string]string{
+		"src/main/lib/Lib.java": "package lib;\npublic class Lib {}\n",
+	}, "v1.0.0")
+	appDir := filepath.Join(root, "app")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[dependencies]\nlib = \"file://"+bareRepo+"@v1.0.0\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir); code != 0 {
+		t.Fatalf("moka sync: %s", errOut)
+	}
+	lockPath := filepath.Join(appDir, lockFileName)
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for field, value := range map[string]string{
+		"commit": "--upload-pack=touch " + marker + ";#",
+		"url":    "ext::sh -c touch% " + marker,
+		"ref":    "--upload-pack=touch " + marker + ";#",
+	} {
+		line := regexp.MustCompile(`(?m)^` + field + ` = ".*"$`)
+		tampered := line.ReplaceAllLiteral(lockBytes, []byte(field+" = "+strconv.Quote(value)))
+		if err := os.WriteFile(lockPath, tampered, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, _, errOut := execCLI(t, t.TempDir(), "", "build", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid "+lockPath) || !strings.Contains(errOut, "moka sync") {
+			t.Errorf("moka build with [[git]] %s = %q: code=%d err=%q, want the lock refused", field, value, code, errOut)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("[[git]] %s = %q ran a command", field, value)
+		}
 	}
 }

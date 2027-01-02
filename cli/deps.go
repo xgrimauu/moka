@@ -109,6 +109,14 @@ type gitDepSpec struct {
 	Ref string
 }
 
+// gitURLPrefixes are the repository forms moka passes to git. None of their
+// transports runs a command named in the URL, unlike ext:: or fd::.
+var gitURLPrefixes = []string{"https://", "http://", "ssh://", "git://", "file://", "git@"}
+
+// gitAllowedProtocols is exported to git as GIT_ALLOW_PROTOCOL, so git refuses
+// every other transport whatever the user's Git configuration allows.
+const gitAllowedProtocols = "https:http:ssh:git:file"
+
 func parseGitSpec(spec string) (gitDepSpec, error) {
 	spec = strings.TrimSpace(spec)
 	atIndex := strings.LastIndexByte(spec, '@')
@@ -123,7 +131,56 @@ func parseGitSpec(spec string) (gitDepSpec, error) {
 			rawURL += ".git"
 		}
 	}
+	if err := checkGitURL(rawURL); err != nil {
+		return gitDepSpec{}, fmt.Errorf("invalid git dependency %q: %w", spec, err)
+	}
+	if err := checkGitRef(ref); err != nil {
+		return gitDepSpec{}, fmt.Errorf("invalid git dependency %q: %w", spec, err)
+	}
 	return gitDepSpec{URL: rawURL, Ref: ref}, nil
+}
+
+func checkGitURL(rawURL string) error {
+	for _, char := range rawURL {
+		if char <= ' ' || char == 0x7f {
+			return fmt.Errorf("repository %q contains a space or control character", rawURL)
+		}
+	}
+	for _, prefix := range gitURLPrefixes {
+		if strings.HasPrefix(rawURL, prefix) && len(rawURL) > len(prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("repository %q must be host/owner/repo, git@host:owner/repo, or an https, http, ssh, git or file URL", rawURL)
+}
+
+func checkGitRef(ref string) error {
+	valid := ref != ""
+	for i := range len(ref) {
+		valid = valid && (isASCIIAlnum(ref[i]) || i > 0 && strings.IndexByte("._/+-", ref[i]) >= 0)
+	}
+	if !valid {
+		return fmt.Errorf("ref %q must start with a letter or digit and contain only letters, digits, '.', '_', '/', '+' and '-'", ref)
+	}
+	return nil
+}
+
+// isGitCommit reports whether value is a full SHA-1 or SHA-256 object name as git rev-parse prints it.
+func isGitCommit(value string) bool {
+	return (len(value) == 40 || len(value) == 64) && isLowerHex(value)
+}
+
+func isLowerHex(value string) bool {
+	for i := range len(value) {
+		if !('0' <= value[i] && value[i] <= '9' || 'a' <= value[i] && value[i] <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(char byte) bool {
+	return '0' <= char && char <= '9' || 'a' <= char && char <= 'z' || 'A' <= char && char <= 'Z'
 }
 
 func normalizeGitRepoKey(rawURL string) string {
@@ -162,21 +219,17 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 	}
 	defer os.RemoveAll(tmpDir)
 
-	fetchTarget := ref
-	if expectedCommit != "" {
-		fetchTarget = expectedCommit
-	}
-
 	if output, err := runGit(tmpDir, "init", "-q"); err != nil {
 		return "", "", "", fmt.Errorf("git init: %w: %s", err, output)
 	}
-	if _, err := runGit(tmpDir, "fetch", "-q", "--depth", "1", url, fetchTarget); err != nil {
+	// Fetch the ref even when moka.lock pins a commit, so a lock cannot pin a commit the ref does not name.
+	if _, err := runGit(tmpDir, "fetch", "-q", "--depth", "1", "--", url, ref); err != nil {
 		// Fall back to full fetch when fetching an untagged commit SHA.
-		if output, fetchErr := runGit(tmpDir, "fetch", "-q", url); fetchErr != nil {
-			return "", "", "", fmt.Errorf("git fetch %s %s: %w: %s", url, fetchTarget, fetchErr, output)
+		if output, fetchErr := runGit(tmpDir, "fetch", "-q", "--", url); fetchErr != nil {
+			return "", "", "", fmt.Errorf("git fetch %s %s: %w: %s", url, ref, fetchErr, output)
 		}
-		if output, checkoutErr := runGit(tmpDir, "checkout", "-q", "--detach", fetchTarget); checkoutErr != nil {
-			return "", "", "", fmt.Errorf("git checkout %s %s: %w: %s", url, fetchTarget, checkoutErr, output)
+		if output, checkoutErr := runGit(tmpDir, "checkout", "-q", "--detach", ref, "--"); checkoutErr != nil {
+			return "", "", "", fmt.Errorf("git checkout %s %s: %w: %s", url, ref, checkoutErr, output)
 		}
 	} else {
 		if output, err := runGit(tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"); err != nil {
@@ -190,7 +243,7 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 	}
 	commit = strings.TrimSpace(headOutput)
 	if expectedCommit != "" && commit != expectedCommit {
-		return "", "", "", fmt.Errorf("git commit mismatch for %s: expected %s, got %s", url, expectedCommit, commit)
+		return "", "", "", fmt.Errorf("git dependency %s@%s is commit %s, but moka.lock pins %s; run `moka sync` to resolve it again", url, ref, commit, expectedCommit)
 	}
 
 	if err := os.RemoveAll(filepath.Join(tmpDir, ".git")); err != nil {
@@ -221,7 +274,7 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 func runGit(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL="+gitAllowedProtocols)
 	output, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(output)), err
 }
@@ -304,6 +357,32 @@ func newDepAppender(target *[]DepInfo) func(DepInfo) {
 
 var errDepsNotPrepared = errors.New("dependencies are not prepared")
 
+// checkLockfile refuses moka.lock entries that moka could not have written,
+// before any of their values reaches git, a URL or a cache path.
+func checkLockfile(projectDir string, lockfile *Lockfile) error {
+	invalid := func(format string, args ...any) error {
+		return fmt.Errorf("invalid %s: %s; run `moka sync` to resolve it again from moka.toml", filepath.Join(projectDir, lockFileName), fmt.Sprintf(format, args...))
+	}
+	for _, group := range []struct {
+		section string
+		entries []LockedGit
+	}{{"git", lockfile.Git}, {"test_git", lockfile.TestGit}} {
+		section := group.section
+		for _, gitDep := range group.entries {
+			if err := checkGitURL(gitDep.URL); err != nil {
+				return invalid("[[%s]] %s: %v", section, gitDep.Name, err)
+			}
+			if err := checkGitRef(gitDep.Ref); err != nil {
+				return invalid("[[%s]] %s: %v", section, gitDep.Name, err)
+			}
+			if !isGitCommit(gitDep.Commit) {
+				return invalid("[[%s]] %s: commit %q is not a 40 or 64 digit hexadecimal object name", section, gitDep.Name, gitDep.Commit)
+			}
+		}
+	}
+	return nil
+}
+
 func lockedDepsCached(cacheDir string, lockfile *Lockfile) bool {
 	for _, lockedJars := range [][]LockedJar{lockfile.Maven, lockfile.TestMaven, lockfile.Processors} {
 		for _, jar := range lockedJars {
@@ -345,6 +424,9 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 				return ResolvedDeps{}, err
 			}
 			if ok && existing.ManifestHash == manifestHash {
+				if err := checkLockfile(absProjectDir, existing); err != nil {
+					return ResolvedDeps{}, err
+				}
 				lockfile = existing
 			}
 		}
