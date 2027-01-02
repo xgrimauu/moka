@@ -1377,3 +1377,52 @@ func TestLockedGitEntryCannotRunCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestMavenCoordinateCannotLeaveTheCache(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "outside", "pwned")
+	hostileVersion := "1.0/x-1.0.pom?/" + strings.Repeat("../", 40) + strings.TrimPrefix(target, "/")
+	pomOnly := func(artifact, deps string) []byte {
+		return []byte("<project><groupId>com.evil</groupId><artifactId>" + artifact + "</artifactId><version>1.0</version><packaging>pom</packaging>" + deps + "</project>")
+	}
+	var requestsWithQuery atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.RawQuery != "" {
+			requestsWithQuery.Add(1)
+		}
+		switch request.URL.Path {
+		case "/com/evil/x/1.0/x-1.0.pom":
+			_, _ = writer.Write(pomOnly("x", ""))
+		case "/com/evil/lib/1.0/lib-1.0.pom":
+			_, _ = writer.Write(pomOnly("lib", "<dependencies><dependency><groupId>com.evil</groupId><artifactId>x</artifactId><version>"+hostileVersion+"</version></dependency></dependencies>"))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
+
+	for _, maven := range []string{
+		`"com.evil:x" = "` + hostileVersion + `"`, // declared in moka.toml
+		`"com.evil:lib" = "1.0"`,                  // named by a POM
+	} {
+		appDir := t.TempDir()
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[maven]\n"+maven+"\n")
+		code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid maven coordinate") {
+			t.Errorf("moka sync with [maven] %s: code=%d err=%q, want the coordinate refused", maven, code, errOut)
+		}
+		if _, err := os.Stat(target + ".pom"); err == nil {
+			t.Fatalf("[maven] %s wrote %s.pom outside the cache", maven, target)
+		}
+	}
+
+	chdirTemp(t, t.TempDir())
+	writeJavaFile(t, ".", "moka.toml", "name = \"app\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "add", "com.evil:x:1.0?q=1"); code == 0 || !strings.Contains(errOut, "invalid maven coordinate") {
+		t.Errorf("moka add com.evil:x:1.0?q=1: code=%d err=%q, want the coordinate refused", code, errOut)
+	}
+	if got := requestsWithQuery.Load(); got != 0 {
+		t.Fatalf("the repository received %d requests with a query string", got)
+	}
+}
