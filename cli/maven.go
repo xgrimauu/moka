@@ -44,7 +44,23 @@ func parseMavenCoord(spec string) (mavenCoord, error) {
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return mavenCoord{}, fmt.Errorf("invalid maven coordinate %q (expected group:artifact:version)", spec)
 	}
-	return mavenCoord{Group: parts[0], Artifact: parts[1], Version: parts[2]}, nil
+	coord := mavenCoord{Group: parts[0], Artifact: parts[1], Version: parts[2]}
+	return coord, checkMavenCoord(coord)
+}
+
+// checkMavenCoord keeps every part of a coordinate to one path segment of a
+// repository URL and of the cache, with no query string.
+func checkMavenCoord(coord mavenCoord) error {
+	for _, part := range []string{coord.Group, coord.Artifact, coord.Version} {
+		valid := part != "" && part != "." && part != ".."
+		for i := range len(part) {
+			valid = valid && (isASCIIAlnum(part[i]) || strings.IndexByte("._-+", part[i]) >= 0)
+		}
+		if !valid {
+			return fmt.Errorf("invalid maven coordinate %q (group, artifact and version may contain only letters, digits, '.', '_', '-' and '+')", coord.String())
+		}
+	}
+	return nil
 }
 
 func mavenRepoURL() string {
@@ -129,6 +145,8 @@ type mavenResolver struct {
 	repoURL  string
 	cacheDir string
 	client   *http.Client
+	// skipDownloads resolves coordinates from POMs only, to verify moka.lock.
+	skipDownloads bool
 
 	mu       sync.Mutex
 	pomCache map[string]*resolvedPOM
@@ -257,6 +275,9 @@ func (resolver *mavenResolver) resolveAll(roots []mavenCoord) ([]LockedJar, erro
 }
 
 func (resolver *mavenResolver) loadPOM(coord mavenCoord) (*resolvedPOM, error) {
+	if err := checkMavenCoord(coord); err != nil {
+		return nil, err
+	}
 	resolver.mu.Lock()
 	if cached, ok := resolver.pomCache[coord.String()]; ok {
 		resolver.mu.Unlock()
@@ -510,6 +531,12 @@ func writeCachedCoordSHA(cacheDir string, coord mavenCoord, jarURL, shaHex strin
 
 func (resolver *mavenResolver) downloadAndAuditParallel(coords []mavenCoord) ([]LockedJar, error) {
 	results := make([]LockedJar, len(coords))
+	if resolver.skipDownloads {
+		for i, coord := range coords {
+			results[i] = LockedJar{Coord: coord.String()}
+		}
+		return results, nil
+	}
 	downloadErrs := make([]error, len(coords))
 
 	semaphore := make(chan struct{}, 8)

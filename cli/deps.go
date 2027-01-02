@@ -109,6 +109,14 @@ type gitDepSpec struct {
 	Ref string
 }
 
+// gitURLPrefixes are the repository forms moka passes to git. None of their
+// transports runs a command named in the URL, unlike ext:: or fd::.
+var gitURLPrefixes = []string{"https://", "http://", "ssh://", "git://", "file://", "git@"}
+
+// gitAllowedProtocols is exported to git as GIT_ALLOW_PROTOCOL, so git refuses
+// every other transport whatever the user's Git configuration allows.
+const gitAllowedProtocols = "https:http:ssh:git:file"
+
 func parseGitSpec(spec string) (gitDepSpec, error) {
 	spec = strings.TrimSpace(spec)
 	atIndex := strings.LastIndexByte(spec, '@')
@@ -123,7 +131,60 @@ func parseGitSpec(spec string) (gitDepSpec, error) {
 			rawURL += ".git"
 		}
 	}
+	if err := checkGitURL(rawURL); err != nil {
+		return gitDepSpec{}, fmt.Errorf("invalid git dependency %q: %w", spec, err)
+	}
+	if err := checkGitRef(ref); err != nil {
+		return gitDepSpec{}, fmt.Errorf("invalid git dependency %q: %w", spec, err)
+	}
 	return gitDepSpec{URL: rawURL, Ref: ref}, nil
+}
+
+func checkGitURL(rawURL string) error {
+	for _, char := range rawURL {
+		if char <= ' ' || char == 0x7f {
+			return fmt.Errorf("repository %q contains a space or control character", rawURL)
+		}
+	}
+	for _, prefix := range gitURLPrefixes {
+		if strings.HasPrefix(rawURL, prefix) && len(rawURL) > len(prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("repository %q must be host/owner/repo, git@host:owner/repo, or an https, http, ssh, git or file URL", rawURL)
+}
+
+func checkGitRef(ref string) error {
+	valid := ref != ""
+	for i := range len(ref) {
+		valid = valid && (isASCIIAlnum(ref[i]) || i > 0 && strings.IndexByte("._/+-", ref[i]) >= 0)
+	}
+	if !valid {
+		return fmt.Errorf("ref %q must start with a letter or digit and contain only letters, digits, '.', '_', '/', '+' and '-'", ref)
+	}
+	return nil
+}
+
+// isGitCommit reports whether value is a full SHA-1 or SHA-256 object name as git rev-parse prints it.
+func isGitCommit(value string) bool {
+	return (len(value) == 40 || len(value) == 64) && isLowerHex(value)
+}
+
+func isSHA256Hex(value string) bool {
+	return len(value) == 64 && isLowerHex(value)
+}
+
+func isLowerHex(value string) bool {
+	for i := range len(value) {
+		if !('0' <= value[i] && value[i] <= '9' || 'a' <= value[i] && value[i] <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(char byte) bool {
+	return '0' <= char && char <= '9' || 'a' <= char && char <= 'z' || 'A' <= char && char <= 'Z'
 }
 
 func normalizeGitRepoKey(rawURL string) string {
@@ -162,21 +223,17 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 	}
 	defer os.RemoveAll(tmpDir)
 
-	fetchTarget := ref
-	if expectedCommit != "" {
-		fetchTarget = expectedCommit
-	}
-
 	if output, err := runGit(tmpDir, "init", "-q"); err != nil {
 		return "", "", "", fmt.Errorf("git init: %w: %s", err, output)
 	}
-	if _, err := runGit(tmpDir, "fetch", "-q", "--depth", "1", url, fetchTarget); err != nil {
+	// Fetch the ref even when moka.lock pins a commit, so a lock cannot pin a commit the ref does not name.
+	if _, err := runGit(tmpDir, "fetch", "-q", "--depth", "1", "--", url, ref); err != nil {
 		// Fall back to full fetch when fetching an untagged commit SHA.
-		if output, fetchErr := runGit(tmpDir, "fetch", "-q", url); fetchErr != nil {
-			return "", "", "", fmt.Errorf("git fetch %s %s: %w: %s", url, fetchTarget, fetchErr, output)
+		if output, fetchErr := runGit(tmpDir, "fetch", "-q", "--", url); fetchErr != nil {
+			return "", "", "", fmt.Errorf("git fetch %s %s: %w: %s", url, ref, fetchErr, output)
 		}
-		if output, checkoutErr := runGit(tmpDir, "checkout", "-q", "--detach", fetchTarget); checkoutErr != nil {
-			return "", "", "", fmt.Errorf("git checkout %s %s: %w: %s", url, fetchTarget, checkoutErr, output)
+		if output, checkoutErr := runGit(tmpDir, "checkout", "-q", "--detach", ref, "--"); checkoutErr != nil {
+			return "", "", "", fmt.Errorf("git checkout %s %s: %w: %s", url, ref, checkoutErr, output)
 		}
 	} else {
 		if output, err := runGit(tmpDir, "checkout", "-q", "--detach", "FETCH_HEAD"); err != nil {
@@ -190,7 +247,7 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 	}
 	commit = strings.TrimSpace(headOutput)
 	if expectedCommit != "" && commit != expectedCommit {
-		return "", "", "", fmt.Errorf("git commit mismatch for %s: expected %s, got %s", url, expectedCommit, commit)
+		return "", "", "", fmt.Errorf("git dependency %s@%s is commit %s, but moka.lock pins %s; run `moka sync` to resolve it again", url, ref, commit, expectedCommit)
 	}
 
 	if err := os.RemoveAll(filepath.Join(tmpDir, ".git")); err != nil {
@@ -221,7 +278,7 @@ func fetchGitSource(cacheDir, url, ref, expectedCommit, expectedSHA string) (com
 func runGit(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL="+gitAllowedProtocols)
 	output, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(output)), err
 }
@@ -304,6 +361,139 @@ func newDepAppender(target *[]DepInfo) func(DepInfo) {
 
 var errDepsNotPrepared = errors.New("dependencies are not prepared")
 
+func invalidLockfile(projectDir, format string, args ...any) error {
+	return fmt.Errorf("invalid %s: %s; run `moka sync` to resolve it again from moka.toml", filepath.Join(projectDir, lockFileName), fmt.Sprintf(format, args...))
+}
+
+// checkLockfile refuses moka.lock entries that moka could not have written,
+// before any of their values reaches git, a URL or a cache path.
+func checkLockfile(projectDir string, lockfile *Lockfile) error {
+	invalid := func(format string, args ...any) error {
+		return invalidLockfile(projectDir, format, args...)
+	}
+	repoURL := mavenRepoURL()
+	for _, group := range []struct {
+		section string
+		entries []LockedJar
+	}{{"maven", lockfile.Maven}, {"test_maven", lockfile.TestMaven}, {"processors", lockfile.Processors}} {
+		for _, jar := range group.entries {
+			coord, err := parseMavenCoord(jar.Coord)
+			if err != nil {
+				return invalid("[[%s]] %v", group.section, err)
+			}
+			if !isSHA256Hex(jar.SHA256) {
+				return invalid("[[%s]] %s: sha256 %q is not 64 hexadecimal digits", group.section, jar.Coord, jar.SHA256)
+			}
+			if want := repoURL + "/" + coord.relPath("jar"); jar.URL != want {
+				return invalid("[[%s]] %s: url %q is not %q, the coordinate's JAR in the Maven repository", group.section, jar.Coord, jar.URL, want)
+			}
+		}
+	}
+	for _, group := range []struct {
+		section string
+		entries []LockedGit
+	}{{"git", lockfile.Git}, {"test_git", lockfile.TestGit}} {
+		section := group.section
+		for _, gitDep := range group.entries {
+			if err := checkGitURL(gitDep.URL); err != nil {
+				return invalid("[[%s]] %s: %v", section, gitDep.Name, err)
+			}
+			if err := checkGitRef(gitDep.Ref); err != nil {
+				return invalid("[[%s]] %s: %v", section, gitDep.Name, err)
+			}
+			if !isGitCommit(gitDep.Commit) {
+				return invalid("[[%s]] %s: commit %q is not a 40 or 64 digit hexadecimal object name", section, gitDep.Name, gitDep.Commit)
+			}
+			if !isSHA256Hex(gitDep.SHA256) {
+				return invalid("[[%s]] %s: sha256 %q is not 64 hexadecimal digits", section, gitDep.Name, gitDep.SHA256)
+			}
+		}
+	}
+	return nil
+}
+
+// verifyLockfile resolves moka.toml again against moka.lock and refuses a lock
+// that holds a dependency or processor the manifests do not lead to, or lacks one.
+// Git sources come from the commits the lock pins, and POMs from the cache when present.
+func verifyLockfile(cacheDir, absProjectDir string, rootManifest *Manifest, lockfile *Lockfile) error {
+	lockedGit := map[bool]map[string]LockedGit{false: {}, true: {}}
+	for isTest, entries := range map[bool][]LockedGit{false: lockfile.Git, true: lockfile.TestGit} {
+		for _, gitDep := range entries {
+			lockedGit[isTest][normalizeGitRepoKey(gitDep.URL)] = gitDep
+		}
+	}
+	fetchGit := func(name, url, ref string, isTest bool) (LockedGit, string, error) {
+		if locked, ok := lockedGit[isTest][normalizeGitRepoKey(url)]; ok && locked.URL == url && locked.Ref == ref {
+			_, _, dir, err := fetchGitSource(cacheDir, url, ref, locked.Commit, locked.SHA256)
+			return locked, dir, err
+		}
+		// A ref that minimal version selection replaces later, or one the lock lacks.
+		return fetchLatestGit(cacheDir, name, url, ref)
+	}
+	resolver := newMavenResolver(cacheDir)
+	resolver.skipDownloads = true
+	derived, err := deriveLockfile(absProjectDir, rootManifest, fetchGit, resolver)
+	if err != nil {
+		return err
+	}
+
+	gitKeys := func(entries []LockedGit) []string {
+		keys := make([]string, len(entries))
+		for i, gitDep := range entries {
+			keys[i] = gitDep.URL + "@" + gitDep.Ref + " (" + gitDep.Commit + ")"
+		}
+		return keys
+	}
+	jarKeys := func(entries []LockedJar) []string {
+		keys := make([]string, len(entries))
+		for i, jar := range entries {
+			keys[i] = jar.Coord
+		}
+		return keys
+	}
+	for _, section := range []struct {
+		name            string
+		locked, derived []string
+	}{
+		{"git", gitKeys(lockfile.Git), gitKeys(derived.Git)},
+		{"test_git", gitKeys(lockfile.TestGit), gitKeys(derived.TestGit)},
+		{"maven", jarKeys(lockfile.Maven), jarKeys(derived.Maven)},
+		{"test_maven", jarKeys(lockfile.TestMaven), jarKeys(derived.TestMaven)},
+		{"processors", jarKeys(lockfile.Processors), jarKeys(derived.Processors)},
+	} {
+		expected := make(map[string]bool, len(section.derived))
+		for _, key := range section.derived {
+			expected[key] = true
+		}
+		for _, key := range section.locked {
+			if !expected[key] {
+				return invalidLockfile(absProjectDir, "[[%s]] %s does not follow from moka.toml and the manifests of its dependencies", section.name, key)
+			}
+			delete(expected, key)
+		}
+		for _, key := range slices.Sorted(maps.Keys(expected)) {
+			return invalidLockfile(absProjectDir, "[[%s]] lacks %s", section.name, key)
+		}
+	}
+	return nil
+}
+
+// A marker in the cache records that this machine resolved or verified a lock
+// with these exact bytes against the configured Maven repository, so a build
+// verifies each lock once.
+func lockfileVerifiedPath(cacheDir string, lockfile *Lockfile) string {
+	return filepath.Join(cacheDir, "deps", "locks", lockfile.digest)
+}
+
+func lockfileVerified(cacheDir string, lockfile *Lockfile) bool {
+	_, err := os.Stat(lockfileVerifiedPath(cacheDir, lockfile))
+	return err == nil
+}
+
+func markLockfileVerified(cacheDir string, lockfile *Lockfile) {
+	_ = writeFileAtomic(lockfileVerifiedPath(cacheDir, lockfile), nil)
+}
+
 func lockedDepsCached(cacheDir string, lockfile *Lockfile) bool {
 	for _, lockedJars := range [][]LockedJar{lockfile.Maven, lockfile.TestMaven, lockfile.Processors} {
 		for _, jar := range lockedJars {
@@ -345,11 +535,14 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 				return ResolvedDeps{}, err
 			}
 			if ok && existing.ManifestHash == manifestHash {
+				if err := checkLockfile(absProjectDir, existing); err != nil {
+					return ResolvedDeps{}, err
+				}
 				lockfile = existing
 			}
 		}
 
-		if opts.KeysOnly && (lockfile == nil || !lockedDepsCached(cacheDir, lockfile)) {
+		if opts.KeysOnly && (lockfile == nil || !lockfileVerified(cacheDir, lockfile) || !lockedDepsCached(cacheDir, lockfile)) {
 			return ResolvedDeps{}, errDepsNotPrepared
 		}
 		if lockfile == nil {
@@ -358,6 +551,12 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 				return ResolvedDeps{}, err
 			}
 		} else {
+			if !lockfileVerified(cacheDir, lockfile) {
+				if err := verifyLockfile(cacheDir, absProjectDir, rootManifest, lockfile); err != nil {
+					return ResolvedDeps{}, err
+				}
+				markLockfileVerified(cacheDir, lockfile)
+			}
 			// Ensure locked artifacts exist in local cache (verifying SHA-256 if re-fetched).
 			for _, lockedJars := range [][]LockedJar{lockfile.Maven, lockfile.TestMaven, lockfile.Processors} {
 				if _, err := ensureLockedMavenJars(cacheDir, lockedJars); err != nil {
@@ -521,8 +720,8 @@ func resolveProjectDeps(jdk JDK, cacheDir, projectDir string, rootManifest *Mani
 				}
 			}
 		}
-		if updated {
-			_ = saveLockfile(absProjectDir, lockfile)
+		if updated && saveLockfile(absProjectDir, lockfile) == nil {
+			markLockfileVerified(cacheDir, lockfile)
 		}
 	}
 
@@ -623,6 +822,29 @@ func resolveSourceDepMap(
 }
 
 func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manifest, manifestHash string) (*Lockfile, error) {
+	fetchGit := func(name, url, ref string, _ bool) (LockedGit, string, error) {
+		return fetchLatestGit(cacheDir, name, url, ref)
+	}
+	lockfile, err := deriveLockfile(absProjectDir, rootManifest, fetchGit, newMavenResolver(cacheDir))
+	if err != nil {
+		return nil, err
+	}
+	lockfile.ManifestHash = manifestHash
+	if err := saveLockfile(absProjectDir, lockfile); err != nil {
+		return nil, err
+	}
+	markLockfileVerified(cacheDir, lockfile)
+	return lockfile, nil
+}
+
+func fetchLatestGit(cacheDir, name, url, ref string) (LockedGit, string, error) {
+	commit, shaHex, dir, err := fetchGitSource(cacheDir, url, ref, "", "")
+	return LockedGit{Name: name, URL: url, Ref: ref, Commit: commit, SHA256: shaHex}, dir, err
+}
+
+// deriveLockfile computes the lock entries that moka.toml leads to. fetchGit
+// returns a Git dependency's lock entry and the directory holding its sources.
+func deriveLockfile(absProjectDir string, rootManifest *Manifest, fetchGit func(name, url, ref string, isTest bool) (LockedGit, string, error), resolver *mavenResolver) (*Lockfile, error) {
 	// Collect all Git and Maven requirements across root, local source folders, and transitive Git source repos.
 	// For Git repos referenced at multiple refs, apply Minimal Version Selection (highest required version wins).
 	type gitReq struct {
@@ -710,28 +932,24 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 			return err
 		}
 
-		if !isTest {
-			for groupArtifact, version := range manifest.Processors {
-				spec := strings.TrimSpace(version)
-				if isLocalDepSpec(absDir, spec) {
-					continue
-				}
-				coord, err := parseMavenCoord(groupArtifact + ":" + spec)
-				if err != nil {
-					return err
-				}
-				if err := checkProcessorSupported(coord); err != nil {
-					return err
-				}
-				if existing, ok := procRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
-					procRoots[coord.GA()] = coord
-				}
-			}
-		}
-
 		return collectSourceDeps(absDir, manifest.Dependencies, isTest, "dependency")
 	}
 
+	// Only the project being built runs processors. Dependencies compile without any, so their [processors] are not resolved.
+	for groupArtifact, version := range rootManifest.Processors {
+		spec := strings.TrimSpace(version)
+		if isLocalDepSpec(absProjectDir, spec) {
+			continue
+		}
+		coord, err := parseMavenCoord(groupArtifact + ":" + spec)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkProcessorSupported(coord); err != nil {
+			return nil, err
+		}
+		procRoots[coord.GA()] = coord
+	}
 	if err := collect(absProjectDir, rootManifest, false); err != nil {
 		return nil, err
 	}
@@ -750,17 +968,11 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 			if existing, ok := fetched[repoKey]; ok && existing.Ref == requirement.Ref {
 				continue
 			}
-			commit, shaHex, gitDir, err := fetchGitSource(cacheDir, requirement.URL, requirement.Ref, "", "")
+			lockedGit, gitDir, err := fetchGit(requirement.Name, requirement.URL, requirement.Ref, isTest)
 			if err != nil {
 				return false, err
 			}
-			fetched[repoKey] = LockedGit{
-				Name:   requirement.Name,
-				URL:    requirement.URL,
-				Ref:    requirement.Ref,
-				Commit: commit,
-				SHA256: shaHex,
-			}
+			fetched[repoKey] = lockedGit
 			progressed = true
 
 			subManifest, ok, err := loadManifest(gitDir)
@@ -790,7 +1002,6 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		}
 	}
 
-	resolver := newMavenResolver(cacheDir)
 	lockedMaven, err := resolver.resolveAll(sortedMavenCoords(mavenRoots))
 	if err != nil {
 		return nil, err
@@ -806,19 +1017,14 @@ func resolveAndWriteLockfile(cacheDir, absProjectDir string, rootManifest *Manif
 		return nil, err
 	}
 
-	lockfile := &Lockfile{
-		Version:      lockVersion,
-		ManifestHash: manifestHash,
-		Git:          slices.Collect(maps.Values(fetchedGit)),
-		TestGit:      slices.Collect(maps.Values(fetchedTestGit)),
-		Maven:        lockedMaven,
-		TestMaven:    lockedTestMaven,
-		Processors:   lockedProcs,
-	}
-	if err := saveLockfile(absProjectDir, lockfile); err != nil {
-		return nil, err
-	}
-	return lockfile, nil
+	return &Lockfile{
+		Version:    lockVersion,
+		Git:        slices.Collect(maps.Values(fetchedGit)),
+		TestGit:    slices.Collect(maps.Values(fetchedTestGit)),
+		Maven:      lockedMaven,
+		TestMaven:  lockedTestMaven,
+		Processors: lockedProcs,
+	}, nil
 }
 
 func sortedMavenCoords(coordsByGA map[string]mavenCoord) []mavenCoord {

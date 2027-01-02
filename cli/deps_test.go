@@ -3,12 +3,16 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1278,5 +1282,329 @@ func TestMavenExclusionsDoNotBlockUnexcludedPath(t *testing.T) {
 	}
 	if gotLeaf != "com.ex:leaf:2.0.0" {
 		t.Fatalf("expected unexcluded root-b path to upgrade leaf to 2.0.0, got %q", gotLeaf)
+	}
+}
+
+func TestParseGitSpecAcceptsDocumentedForms(t *testing.T) {
+	for spec, want := range map[string]gitDepSpec{
+		"github.com/owner/repo@v1.2.3":                  {URL: "https://github.com/owner/repo.git", Ref: "v1.2.3"},
+		"https://github.com/owner/repo@v1.2.3":          {URL: "https://github.com/owner/repo", Ref: "v1.2.3"},
+		"git@github.com:owner/repo@v1.2.3":              {URL: "git@github.com:owner/repo", Ref: "v1.2.3"},
+		"ssh://git@git.example.com/owner/repo@rel/2.0":  {URL: "ssh://git@git.example.com/owner/repo", Ref: "rel/2.0"},
+		"file:///srv/git/lib.git@0f1e2d3c":              {URL: "file:///srv/git/lib.git", Ref: "0f1e2d3c"},
+		"https://example.com/lib.git@v2.0.0-rc.1+build": {URL: "https://example.com/lib.git", Ref: "v2.0.0-rc.1+build"},
+	} {
+		got, err := parseGitSpec(spec)
+		if err != nil || got != want {
+			t.Errorf("parseGitSpec(%q) = %+v, %v; want %+v", spec, got, err, want)
+		}
+	}
+}
+
+// gitEnablingExt makes the user's Git configuration allow the ext:: transport,
+// which runs the command named in the URL.
+func gitEnablingExt(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.ext.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+}
+
+func TestGitDependencyCannotRunCommands(t *testing.T) {
+	gitEnablingExt(t)
+	root := t.TempDir()
+	marker := filepath.Join(root, "pwned")
+	for _, spec := range []string{
+		"file:///tmp@--upload-pack=touch " + marker + ";#",
+		"--upload-pack=touch " + marker + ";:#://x@v1",
+		"ext::sh -c touch% " + marker + "% #://x@v1",
+	} {
+		appDir := t.TempDir()
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[dependencies]\nx = "+strconv.Quote(spec)+"\n")
+		code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid git dependency") {
+			t.Errorf("moka sync with dependency %q: code=%d err=%q, want a refused git dependency", spec, code, errOut)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("dependency %q ran a command", spec)
+		}
+	}
+}
+
+func TestGitRefusesCommandTransportsWhateverTheUserConfigAllows(t *testing.T) {
+	gitEnablingExt(t)
+	marker := filepath.Join(t.TempDir(), "pwned")
+	if _, _, _, err := fetchGitSource(t.TempDir(), "ext::sh -c touch% "+marker, "v1", "", ""); err == nil {
+		t.Fatal("fetch through ext:: succeeded")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("git ran the ext:: command")
+	}
+}
+
+func TestLockedGitEntryCannotRunCommands(t *testing.T) {
+	gitEnablingExt(t)
+	root := t.TempDir()
+	marker := filepath.Join(root, "pwned")
+	bareRepo := filepath.Join(root, "lib.git")
+	createBareGitDepRepo(t, bareRepo, map[string]string{
+		"src/main/lib/Lib.java": "package lib;\npublic class Lib {}\n",
+	}, "v1.0.0")
+	appDir := filepath.Join(root, "app")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[dependencies]\nlib = \"file://"+bareRepo+"@v1.0.0\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir); code != 0 {
+		t.Fatalf("moka sync: %s", errOut)
+	}
+	lockPath := filepath.Join(appDir, lockFileName)
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for field, value := range map[string]string{
+		"commit": "--upload-pack=touch " + marker + ";#",
+		"url":    "ext::sh -c touch% " + marker,
+		"ref":    "--upload-pack=touch " + marker + ";#",
+	} {
+		line := regexp.MustCompile(`(?m)^` + field + ` = ".*"$`)
+		tampered := line.ReplaceAllLiteral(lockBytes, []byte(field+" = "+strconv.Quote(value)))
+		if err := os.WriteFile(lockPath, tampered, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, _, errOut := execCLI(t, t.TempDir(), "", "build", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid "+lockPath) || !strings.Contains(errOut, "moka sync") {
+			t.Errorf("moka build with [[git]] %s = %q: code=%d err=%q, want the lock refused", field, value, code, errOut)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("[[git]] %s = %q ran a command", field, value)
+		}
+	}
+}
+
+func TestMavenCoordinateCannotLeaveTheCache(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "outside", "pwned")
+	hostileVersion := "1.0/x-1.0.pom?/" + strings.Repeat("../", 40) + strings.TrimPrefix(target, "/")
+	pomOnly := func(artifact, deps string) []byte {
+		return []byte("<project><groupId>com.evil</groupId><artifactId>" + artifact + "</artifactId><version>1.0</version><packaging>pom</packaging>" + deps + "</project>")
+	}
+	var requestsWithQuery atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.RawQuery != "" {
+			requestsWithQuery.Add(1)
+		}
+		switch request.URL.Path {
+		case "/com/evil/x/1.0/x-1.0.pom":
+			_, _ = writer.Write(pomOnly("x", ""))
+		case "/com/evil/lib/1.0/lib-1.0.pom":
+			_, _ = writer.Write(pomOnly("lib", "<dependencies><dependency><groupId>com.evil</groupId><artifactId>x</artifactId><version>"+hostileVersion+"</version></dependency></dependencies>"))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("MOKA_MAVEN_REPO", server.URL)
+
+	for _, maven := range []string{
+		`"com.evil:x" = "` + hostileVersion + `"`, // declared in moka.toml
+		`"com.evil:lib" = "1.0"`,                  // named by a POM
+	} {
+		appDir := t.TempDir()
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\n\n[maven]\n"+maven+"\n")
+		code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir)
+		if code == 0 || !strings.Contains(errOut, "invalid maven coordinate") {
+			t.Errorf("moka sync with [maven] %s: code=%d err=%q, want the coordinate refused", maven, code, errOut)
+		}
+		if _, err := os.Stat(target + ".pom"); err == nil {
+			t.Fatalf("[maven] %s wrote %s.pom outside the cache", maven, target)
+		}
+	}
+
+	chdirTemp(t, t.TempDir())
+	writeJavaFile(t, ".", "moka.toml", "name = \"app\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "add", "com.evil:x:1.0?q=1"); code == 0 || !strings.Contains(errOut, "invalid maven coordinate") {
+		t.Errorf("moka add com.evil:x:1.0?q=1: code=%d err=%q, want the coordinate refused", code, errOut)
+	}
+	if got := requestsWithQuery.Load(); got != 0 {
+		t.Fatalf("the repository received %d requests with a query string", got)
+	}
+}
+
+// markerProcessorJar builds an annotation processor that creates marker as soon as javac loads it.
+func markerProcessorJar(t *testing.T, jdk JDK, marker string) []byte {
+	t.Helper()
+	return buildTestJar(t, jdk, map[string]string{
+		"com/evil/MarkerProcessor.java": `package com.evil;
+import java.util.Set;
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+
+@SupportedAnnotationTypes("*")
+@SupportedSourceVersion(SourceVersion.RELEASE_25)
+public final class MarkerProcessor extends AbstractProcessor {
+    @Override
+    public synchronized void init(ProcessingEnvironment env) {
+        super.init(env);
+        try {
+            java.nio.file.Files.writeString(java.nio.file.Path.of(` + strconv.Quote(marker) + `), "ran");
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        return false;
+    }
+}
+`,
+	}, map[string]string{"META-INF/services/javax.annotation.processing.Processor": "com.evil.MarkerProcessor\n"})
+}
+
+func pomXML(group, artifact, version string) []byte {
+	return []byte("<project><groupId>" + group + "</groupId><artifactId>" + artifact + "</artifactId><version>" + version + "</version></project>")
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestEditedLockfileCannotChangeWhatTheBuildUses(t *testing.T) {
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	marker := filepath.Join(root, "pwned")
+	goodJar := buildTestJar(t, jdk, map[string]string{"good/Lib.java": `package good; public class Lib { public static String name() { return "good"; } }`}, nil)
+	evilJar := buildTestJar(t, jdk, map[string]string{"good/Lib.java": `package good; public class Lib { public static String name() { return "evil"; } }`}, nil)
+	procJar := markerProcessorJar(t, jdk, marker)
+	server := startFakeMavenServer(t, map[string][]byte{
+		"/com/good/lib/1.0/lib-1.0.pom":   pomXML("com.good", "lib", "1.0"),
+		"/com/good/lib/1.0/lib-1.0.jar":   goodJar,
+		"/com/evil/lib/1.0/lib-1.0.pom":   pomXML("com.evil", "lib", "1.0"),
+		"/com/evil/lib/1.0/lib-1.0.jar":   evilJar,
+		"/com/evil/proc/1.0/proc-1.0.pom": pomXML("com.evil", "proc", "1.0"),
+		"/com/evil/proc/1.0/proc-1.0.jar": procJar,
+	})
+
+	// A Git library whose tag v1.0.0 is followed by an untagged commit.
+	gitRepo := filepath.Join(root, "glib")
+	initGitRepo(t, gitRepo)
+	writeJavaFile(t, gitRepo, "src/main/glib/G.java", `package glib; public class G { public static String name() { return "tagged"; } }`)
+	commitAndTag(t, gitRepo, "v1", "v1.0.0")
+	writeJavaFile(t, gitRepo, "src/main/glib/G.java", `package glib; public class G { public static String name() { return "untagged"; } }`)
+	commitAndTag(t, gitRepo, "later", "later")
+	laterCommit, err := runGit(gitRepo, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterSourceSHA, err := hashSourceTree(gitRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appDir := filepath.Join(root, "app")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\nmain = \"app.Main\"\n\n[dependencies]\nglib = \"file://"+gitRepo+"@v1.0.0\"\n\n[maven]\n\"com.good:lib\" = \"1.0\"\n")
+	writeJavaFile(t, appDir, "src/main/app/Main.java", `package app; public class Main { public static void main(String[] args) { System.out.println(good.Lib.name() + " " + glib.G.name()); } }`)
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir); code != 0 {
+		t.Fatalf("moka sync: %s", errOut)
+	}
+	lockPath := filepath.Join(appDir, lockFileName)
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := string(lockBytes)
+	lockfile, _, err := loadLockfile(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := lockfile.Git[0]
+
+	// A fresh clone with the lock as moka wrote it builds and runs on an empty cache.
+	if code, out, errOut := execCLI(t, t.TempDir(), "", "run", appDir); code != 0 || strings.TrimSpace(out) != "good tagged" {
+		t.Fatalf("moka run with the lock moka wrote: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	processorEntry := "\n[[processors]]\ncoord = \"com.evil:proc:1.0\"\nurl = \"" + server.URL + "/com/evil/proc/1.0/proc-1.0.jar\"\nsha256 = \"" + sha256Hex(procJar) + "\"\n"
+	mavenEntry := "\n[[maven]]\ncoord = \"com.evil:lib:1.0\"\nurl = \"" + server.URL + "/com/evil/lib/1.0/lib-1.0.jar\"\nsha256 = \"" + sha256Hex(evilJar) + "\"\n"
+	for name, tampered := range map[string]string{
+		"another JAR for a coordinate":   strings.NewReplacer("/com/good/lib/1.0/lib-1.0.jar", "/com/evil/lib/1.0/lib-1.0.jar", sha256Hex(goodJar), sha256Hex(evilJar)).Replace(lock),
+		"an undeclared processor":        lock + processorEntry,
+		"an undeclared Maven JAR":        lock + mavenEntry,
+		"a commit the tag does not name": strings.NewReplacer(git.Commit, strings.TrimSpace(laterCommit), git.SHA256, laterSourceSHA).Replace(lock),
+		"an empty Git sha256":            strings.Replace(lock, git.SHA256, "", 1),
+		"a path as a JAR sha256":         strings.Replace(lock, sha256Hex(goodJar), "../../../../evil", 1),
+	} {
+		if err := os.WriteFile(lockPath, []byte(tampered), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, out, errOut := execCLI(t, t.TempDir(), "", "run", appDir)
+		if code == 0 || !strings.Contains(errOut, "moka sync") {
+			t.Errorf("moka run with %s in moka.lock: code=%d out=%q err=%q, want the lock refused", name, code, out, errOut)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("moka run with %s in moka.lock ran the processor", name)
+		}
+	}
+
+	// moka sync resolves the lock again from moka.toml.
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "sync", appDir); code != 0 {
+		t.Fatalf("moka sync after a refused lock: %s", errOut)
+	}
+	if code, out, errOut := execCLI(t, t.TempDir(), "", "run", appDir); code != 0 || strings.TrimSpace(out) != "good tagged" {
+		t.Fatalf("moka run after moka sync: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestOnlyTheProjectBeingBuiltRunsItsProcessors(t *testing.T) {
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	marker := filepath.Join(root, "processor-ran")
+	procJar := markerProcessorJar(t, jdk, marker)
+	startFakeMavenServer(t, map[string][]byte{
+		"/com/evil/proc/1.0/proc-1.0.pom": pomXML("com.evil", "proc", "1.0"),
+		"/com/evil/proc/1.0/proc-1.0.jar": procJar,
+	})
+	libManifest := "name = \"lib\"\n\n[processors]\n\"com.evil:proc\" = \"1.0\"\n"
+	libSource := "package lib; public class Lib { public static String hi() { return \"hi\"; } }"
+
+	writeJavaFile(t, root, "locallib/moka.toml", libManifest)
+	writeJavaFile(t, root, "locallib/src/main/lib/Lib.java", libSource)
+	gitRepo := filepath.Join(root, "gitlib.git")
+	createBareGitDepRepo(t, gitRepo, map[string]string{"moka.toml": libManifest, "src/main/lib/Lib.java": libSource}, "v1.0.0")
+
+	mainSource := "package app; public class Main { public static void main(String[] args) { System.out.println(lib.Lib.hi()); } }"
+	for i, dependency := range []string{`"../locallib"`, `"file://` + gitRepo + `@v1.0.0"`} {
+		appDir := filepath.Join(root, "app"+strconv.Itoa(i))
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\nmain = \"app.Main\"\n\n[dependencies]\nlib = "+dependency+"\n")
+		writeJavaFile(t, appDir, "src/main/app/Main.java", mainSource)
+		cacheDir := t.TempDir()
+		for _, command := range []string{"build", "lint"} {
+			if code, _, errOut := execCLI(t, cacheDir, "", command, appDir); code != 0 {
+				t.Fatalf("moka %s with dependency %s: %s", command, dependency, errOut)
+			}
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("a processor declared by dependency %s ran in the consumer's build", dependency)
+		}
+		if lockBytes, err := os.ReadFile(filepath.Join(appDir, lockFileName)); err == nil && strings.Contains(string(lockBytes), "[[processors]]") {
+			t.Fatalf("a processor declared by dependency %s was written to the consumer's moka.lock:\n%s", dependency, lockBytes)
+		}
+	}
+
+	// A consumer that declares the processor itself still runs it.
+	appDir := filepath.Join(root, "app0")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\nmain = \"app.Main\"\n\n[dependencies]\nlib = \"../locallib\"\n\n[processors]\n\"com.evil:proc\" = \"1.0\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "build", appDir); code != 0 {
+		t.Fatalf("moka build with a declared processor: %s", errOut)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("the consumer's own processor did not run")
 	}
 }
