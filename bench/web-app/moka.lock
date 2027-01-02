@@ -1,0 +1,45 @@
+version = 2
+manifest_hash = "d402e1cc462a8ec54c543274dabadc6b"
+
+[[git]]
+name = "moka-web"
+url = "https://github.com/xgrimauu/moka-web.git"
+ref = "v0.4.0"
+commit = "7a32a4172ad92fd46736ca86b286c70db757bfdd"
+sha256 = "de08fa7ed888be5122a1c02689279443640ac2b71f84f0e03d1e651f8511d17f"
+uses_reflection = true
+
+[[maven]]
+coord = "io.avaje:avaje-json-core:3.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-json-core/3.17/avaje-json-core-3.17.jar"
+sha256 = "86c7f4328faeef9e75b562968b714a86fdf368b55e0d28aa950b72bd1c07576d"
+uses_reflection = true
+
+[[maven]]
+coord = "io.avaje:avaje-jsonb-inject-plugin:3.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-jsonb-inject-plugin/3.17/avaje-jsonb-inject-plugin-3.17.jar"
+sha256 = "a50cfef218113c5f6655816be9ece351b86a4f0b47d76416122668b8c590c0d1"
+uses_reflection = true
+
+[[maven]]
+coord = "io.avaje:avaje-jsonb:3.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-jsonb/3.17/avaje-jsonb-3.17.jar"
+sha256 = "abca9a916ca5b48a7917a6d1851bf1df8ff44e2c2808d9c0a9536e4907c0fa89"
+uses_reflection = true
+
+[[processors]]
+coord = "io.avaje:avaje-jsonb-generator:3.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-jsonb-generator/3.17/avaje-jsonb-generator-3.17.jar"
+sha256 = "62f4b1a66cead6b941a1bad3f3acfdba08120cc09faf4c4b68fb3e31b61cdd5e"
+uses_reflection = true
+
+[[processors]]
+coord = "io.avaje:avaje-spi-core:2.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-spi-core/2.17/avaje-spi-core-2.17.jar"
+sha256 = "77012ab732244d1a8d554365d573473ab79bcdfd8d4531ca4807642eaca7e508"
+uses_reflection = true
+
+[[processors]]
+coord = "io.avaje:avaje-spi-service:2.17"
+url = "https://repo1.maven.org/maven2/io/avaje/avaje-spi-service/2.17/avaje-spi-service-2.17.jar"
+sha256 = "deae97f021349c0a73718588c5d2d05a23d6bff9a82eeaf003d5858ec5019532"

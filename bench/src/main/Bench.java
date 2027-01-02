@@ -19,9 +19,10 @@ public final class Bench {
     private static final String GRADLE = Files.isExecutable(Path.of("/opt/homebrew/bin/gradle")) ? "/opt/homebrew/bin/gradle" : "gradle";
     private static final String HELLO_OUTPUT = "hello-single-file";
     private static final String AUTHOR_SERVICE = "src/main/java/com/xavi/microserver/service/AuthorService.java";
+    private static final Pattern LIVE_GRADLE_DAEMON = Pattern.compile("^\\s*(\\d+)\\s+(?:IDLE|BUSY|CANCELED|BROKEN)\\b", Pattern.MULTILINE);
     private static final Map<String, String> MOKA_ENV = Map.of("MOKA_CACHE_DIR", MOKA_CACHE.toString());
     private static final Map<String, String> NO_ENV = Map.of();
-    private static final List<String> SUITE_FLAGS = List.of("--single", "--gson", "--multifile");
+    private static final List<String> SUITE_FLAGS = List.of("--single", "--gson", "--multifile", "--web");
     private static final Pattern DAEMON_PID = Pattern.compile("pid=(\\d+)");
 
     private final Path root;
@@ -41,7 +42,7 @@ public final class Bench {
         List<String> flags = List.of(args);
         for (String flag : flags) {
             if (!SUITE_FLAGS.contains(flag) && !flag.equals("--response-only")) {
-                System.err.println("usage: moka run -- [--single] [--gson] [--multifile] [--response-only]");
+                System.err.println("usage: moka run -- [--single] [--gson] [--multifile] [--web] [--response-only]");
                 System.exit(2);
             }
         }
@@ -62,6 +63,9 @@ public final class Bench {
             }
             if (runAllSuites || flags.contains("--multifile")) {
                 bench.multiFile();
+            }
+            if (runAllSuites || flags.contains("--web")) {
+                bench.web();
             }
         } finally {
             Proc.runQuietly(null, MOKA_ENV, bench.moka, "daemon", "stop");
@@ -137,6 +141,7 @@ public final class Bench {
     }
 
     private record BuildResults(
+            String gradleTask,
             double[] mokaCold,
             double[] gradleCold,
             double[] mokaEdit,
@@ -147,15 +152,34 @@ public final class Bench {
         void print(String editedFile) {
             System.out.println("1. Cold build (no daemon, empty build cache):");
             row("moka build (fat JAR)", mokaCold);
-            row("gradle jar", gradleCold, mokaCold);
+            row("gradle " + gradleTask, gradleCold, mokaCold);
             System.out.println("\n2. Warm edited build (edit " + editedFile + ", median of " + mokaEdit.length + "):");
             row("moka build (fat JAR)", mokaEdit);
-            row("gradle jar (config cache)", gradleEdit, mokaEdit);
+            row("gradle " + gradleTask + " (config cache)", gradleEdit, mokaEdit);
             System.out.println("\n3. Cached build (no changes, median of " + mokaCached.length + "):");
             row("moka build (fat JAR)", mokaCached);
-            row("gradle jar (config cache)", gradleCached, mokaCached);
+            row("gradle " + gradleTask + " (config cache)", gradleCached, mokaCached);
         }
     }
+
+    private record RunResults(
+            String gradleTask,
+            double[] mokaEdit,
+            double[] gradleEdit,
+            double[] mokaCached,
+            double[] gradleCached) {
+
+        void print() {
+            System.out.println("\n4. Edit 1 file -> compile + start HTTP server + GET /get 200 (median of " + mokaEdit.length + "):");
+            row("moka run", mokaEdit);
+            row("gradle " + gradleTask + " (config cache)", gradleEdit, mokaEdit);
+            System.out.println("\n5. Unchanged -> start HTTP server + GET /get 200 (median of " + mokaCached.length + "):");
+            row("moka run", mokaCached);
+            row("gradle " + gradleTask + " (config cache)", gradleCached, mokaCached);
+        }
+    }
+
+    private record Served(HttpBench.Latency mokaLatency, HttpBench.Latency gradleLatency, double mokaRssMb, double gradleRssMb) {}
 
     private BuildResults measureBuildSuite(
             Path mokaAppDir,
@@ -163,20 +187,21 @@ public final class Bench {
             Path mokaEditFile,
             Path gradleEditFile,
             String jarPath,
+            String gradleTask,
             int warmups,
             IntFunction<String> sourceGen) throws IOException, InterruptedException {
         resetMoka();
         Files.deleteIfExists(Path.of(jarPath));
         resetGradle(gradleAppDir);
         double[] mokaCold = {moka(mokaAppDir, "build", "-o", jarPath)};
-        double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", "jar")};
+        double[] gradleCold = {time(gradleAppDir, GRADLE, "--no-configuration-cache", gradleTask)};
 
         for (int i = 0; i < warmups; i++) {
             String source = sourceGen.apply(100 + i);
             Files.writeString(mokaEditFile, source);
             moka(mokaAppDir, "build", "-o", jarPath);
             Files.writeString(gradleEditFile, source);
-            time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+            time(gradleAppDir, GRADLE, "--configuration-cache", gradleTask);
         }
 
         double[] mokaEdit = new double[5];
@@ -186,17 +211,44 @@ public final class Bench {
             Files.writeString(mokaEditFile, source);
             mokaEdit[i] = moka(mokaAppDir, "build", "-o", jarPath);
             Files.writeString(gradleEditFile, source);
-            gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+            gradleEdit[i] = time(gradleAppDir, GRADLE, "--configuration-cache", gradleTask);
         }
 
-        time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        time(gradleAppDir, GRADLE, "--configuration-cache", gradleTask);
         double[] mokaCached = new double[5];
         double[] gradleCached = new double[5];
         for (int i = 0; i < 5; i++) {
             mokaCached[i] = moka(mokaAppDir, "build", "-o", jarPath);
-            gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+            gradleCached[i] = time(gradleAppDir, GRADLE, "--configuration-cache", gradleTask);
         }
-        return new BuildResults(mokaCold, gradleCold, mokaEdit, gradleEdit, mokaCached, gradleCached);
+        return new BuildResults(gradleTask, mokaCold, gradleCold, mokaEdit, gradleEdit, mokaCached, gradleCached);
+    }
+
+    private RunResults measureServerRuns(
+            Path mokaAppDir,
+            Path gradleAppDir,
+            Path mokaEditFile,
+            Path gradleEditFile,
+            String gradleTask,
+            IntFunction<String> sourceGen) throws IOException, InterruptedException {
+        serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", gradleTask);
+        double[] mokaEdit = new double[5];
+        double[] gradleEdit = new double[5];
+        for (int i = 0; i < 5; i++) {
+            String source = sourceGen.apply(400 + i);
+            Files.writeString(mokaEditFile, source);
+            mokaEdit[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
+            Files.writeString(gradleEditFile, source);
+            gradleEdit[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", gradleTask);
+        }
+
+        double[] mokaCached = new double[5];
+        double[] gradleCached = new double[5];
+        for (int i = 0; i < 5; i++) {
+            mokaCached[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
+            gradleCached[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", gradleTask);
+        }
+        return new RunResults(gradleTask, mokaEdit, gradleEdit, mokaCached, gradleCached);
     }
 
     private void gson() throws Exception {
@@ -214,7 +266,7 @@ public final class Bench {
             output(HttpBench.EXPECTED_BODY, mokaAppDir, NO_ENV, java, "-jar", jarPath);
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "run");
 
-            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaMainFile, gradleMainFile, jarPath, 2, Bench::gsonSource);
+            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaMainFile, gradleMainFile, jarPath, "jar", 2, Bench::gsonSource);
 
             output(HttpBench.EXPECTED_BODY, gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
             double[] mokaEditRun = new double[3];
@@ -258,62 +310,144 @@ public final class Bench {
         String mokaOriginal = Files.readString(mokaAuthorFile);
         String gradleOriginal = Files.readString(gradleAuthorFile);
         try {
-            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaAuthorFile, gradleAuthorFile, jarPath, 3, Bench::authorSource);
-
-            serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
-            double[] mokaEditRun = new double[3];
-            double[] gradleEditRun = new double[3];
-            for (int i = 0; i < 3; i++) {
-                Files.writeString(mokaAuthorFile, authorSource(400 + i));
-                mokaEditRun[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
-                Files.writeString(gradleAuthorFile, authorSource(400 + i));
-                gradleEditRun[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
-            }
-
-            double[] mokaCachedRun = new double[3];
-            double[] gradleCachedRun = new double[3];
-            for (int i = 0; i < 3; i++) {
-                mokaCachedRun[i] = serverGet(mokaAppDir, MOKA_ENV, moka, "run");
-                gradleCachedRun[i] = serverGet(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
-            }
+            BuildResults builds = measureBuildSuite(mokaAppDir, gradleAppDir, mokaAuthorFile, gradleAuthorFile, jarPath, "jar", 3, Bench::authorSource);
+            RunResults runs = measureServerRuns(mokaAppDir, gradleAppDir, mokaAuthorFile, gradleAuthorFile, "run", Bench::authorSource);
 
             double mokaRssMb = mokaDaemonRssMb();
-            double gradleRssMb = gradleDaemonRssMb();
-
-            HttpBench.Latency mokaLatency = latency(mokaAppDir, MOKA_ENV, moka, "run");
-            HttpBench.Latency gradleLatency = latency(gradleAppDir, NO_ENV, GRADLE, "--configuration-cache", "run");
+            double gradleRssMb = gradleDaemonRssMb(gradleAppDir);
 
             System.out.println("=== Suite 3: Multi-file 18-file HTTP server (moka-app vs gradle-app) ===");
             System.out.println("=== VERIFIED: GET /get returned HTTP 200 {\"author\":\"John Doe\"} on both moka and Gradle ===\n");
             builds.print("AuthorService.java");
-            System.out.println("\n4. Edit 1 file -> compile + start HTTP server + GET /get 200 (median of 3):");
-            row("moka run", mokaEditRun);
-            row("gradle run (config cache)", gradleEditRun, mokaEditRun);
-            System.out.println("\n5. Unchanged -> start HTTP server + GET /get 200 (median of 3):");
-            row("moka run", mokaCachedRun);
-            row("gradle run (config cache)", gradleCachedRun, mokaCachedRun);
+            runs.print();
             System.out.println("\n6. Resident daemon memory (RSS):");
-            System.out.printf("   %-30s%7.1f MB%n", "moka worker daemon:", mokaRssMb);
-            System.out.printf("   %-30s%7.1f MB%s%n", "gradle daemon:", gradleRssMb,
+            System.out.printf("   %-30s%7.1f MiB%n", "moka worker daemon:", mokaRssMb);
+            System.out.printf("   %-30s%7.1f MiB%s%n", "gradle daemon:", gradleRssMb,
                     mokaRssMb > 0 ? "  (%.1fx more memory)".formatted(gradleRssMb / mokaRssMb) : "");
             System.out.println();
-            printLatency(mokaLatency, gradleLatency);
+            printJarLatency(mokaAppDir, gradleAppDir, jarPath);
         } finally {
             Files.writeString(mokaAuthorFile, mokaOriginal);
             Files.writeString(gradleAuthorFile, gradleOriginal);
         }
     }
 
-    private void responseOnly() throws Exception {
-        HttpBench.Latency mokaLatency = latency(root.resolve("moka-app"), MOKA_ENV, moka, "run");
-        HttpBench.Latency gradleLatency = latency(root.resolve("gradle-app"), NO_ENV, GRADLE, "--configuration-cache", "run");
-        printLatency(mokaLatency, gradleLatency);
+    // The same four-test JSON service on moka-web and on Spring Boot. Unlike the other suites this compares
+    // two stacks, not only two build tools: the frameworks differ as well.
+    private void web() throws Exception {
+        Path mokaAppDir = root.resolve("web-app");
+        Path gradleAppDir = root.resolve("gradle-web-app");
+        Path mokaServiceFile = mokaAppDir.resolve("src/main/authors/AuthorService.java");
+        Path gradleServiceFile = gradleAppDir.resolve("src/main/java/authors/AuthorService.java");
+        Path mokaTestFile = mokaAppDir.resolve("src/test/authors/AuthorsTest.java");
+        Path gradleTestFile = gradleAppDir.resolve("src/test/java/authors/AuthorsTest.java");
+        Path mokaJar = OUT.resolve("web-app.jar");
+        Path gradleJar = gradleAppDir.resolve("build/libs/web-app.jar");
+        String mokaServiceOriginal = Files.readString(mokaServiceFile);
+        String gradleServiceOriginal = Files.readString(gradleServiceFile);
+        String mokaTestOriginal = Files.readString(mokaTestFile);
+        String gradleTestOriginal = Files.readString(gradleTestFile);
+        try {
+            // Download moka-web, Spring Boot and the test libraries before anything is timed.
+            moka(mokaAppDir, "sync");
+            time(gradleAppDir, GRADLE, "bootJar", "test");
+
+            BuildResults builds = measureBuildSuite(
+                    mokaAppDir, gradleAppDir, mokaServiceFile, gradleServiceFile, mokaJar.toString(), "bootJar", 3, Bench::webAuthorSource);
+            RunResults runs = measureServerRuns(mokaAppDir, gradleAppDir, mokaServiceFile, gradleServiceFile, "bootRun", Bench::webAuthorSource);
+
+            moka(mokaAppDir, "build", "-o", mokaJar.toString());
+            time(gradleAppDir, GRADLE, "--configuration-cache", "bootJar");
+            double[] mokaJarStart = new double[5];
+            double[] gradleJarStart = new double[5];
+            for (int i = 0; i < 5; i++) {
+                mokaJarStart[i] = serverGet(mokaAppDir, NO_ENV, java, "-jar", mokaJar.toString());
+                gradleJarStart[i] = serverGet(gradleAppDir, NO_ENV, java, "-jar", gradleJar.toString());
+            }
+
+            moka(mokaAppDir, "test");
+            time(gradleAppDir, GRADLE, "--configuration-cache", "test");
+            double[] mokaEditTest = new double[5];
+            double[] gradleEditTest = new double[5];
+            for (int i = 0; i < 5; i++) {
+                bumpRevision(mokaTestFile, 200 + i);
+                mokaEditTest[i] = moka(mokaAppDir, "test");
+                bumpRevision(gradleTestFile, 200 + i);
+                gradleEditTest[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "test");
+            }
+
+            // moka test runs the tests every time. Gradle skips an up-to-date test task, so --rerun makes it run them too.
+            time(gradleAppDir, GRADLE, "--configuration-cache", "test", "--rerun");
+            double[] mokaRerunTest = new double[5];
+            double[] gradleRerunTest = new double[5];
+            for (int i = 0; i < 5; i++) {
+                mokaRerunTest[i] = moka(mokaAppDir, "test");
+                gradleRerunTest[i] = time(gradleAppDir, GRADLE, "--configuration-cache", "test", "--rerun");
+            }
+
+            double mokaJarMb = Files.size(mokaJar) / (1024.0 * 1024.0);
+            double gradleJarMb = Files.size(gradleJar) / (1024.0 * 1024.0);
+            double mokaDaemonMb = mokaDaemonRssMb();
+            double gradleDaemonMb = gradleDaemonRssMb(gradleAppDir);
+            Served served = serveJars(mokaAppDir, mokaJar.toString(), gradleAppDir, gradleJar.toString());
+
+            System.out.println("=== Suite 4: JSON HTTP service (web-app on moka-web vs gradle-web-app on Spring Boot) ===");
+            System.out.println("=== VERIFIED: GET /get returned HTTP 200 {\"author\":\"John Doe\"} on both moka-web and Spring Boot ===\n");
+            builds.print("AuthorService.java");
+            runs.print();
+            System.out.println("\n6. Fat JAR -> java -jar + GET /get 200 (median of 5):");
+            row("moka-web JAR", mokaJarStart);
+            row("Spring Boot JAR", gradleJarStart, mokaJarStart);
+            System.out.println("\n7. Edit 1 test file -> compile + run 4 tests (median of 5):");
+            row("moka test", mokaEditTest);
+            row("gradle test (config cache)", gradleEditTest, mokaEditTest);
+            System.out.println("\n8. Unchanged -> run 4 tests again (median of 5):");
+            row("moka test", mokaRerunTest);
+            row("gradle test --rerun", gradleRerunTest, mokaRerunTest);
+            System.out.println("\n9. Fat JAR size:");
+            megabytes("moka-web JAR", mokaJarMb, 0);
+            megabytes("Spring Boot JAR", gradleJarMb, mokaJarMb);
+            System.out.println("\n10. Resident daemon memory (RSS):");
+            megabytes("moka worker daemon", mokaDaemonMb, 0);
+            megabytes("gradle daemon", gradleDaemonMb, mokaDaemonMb);
+            System.out.println("\n11. Resident service memory (RSS of java -jar after 1201 requests):");
+            megabytes("moka-web service", served.mokaRssMb(), 0);
+            megabytes("Spring Boot service", served.gradleRssMb(), served.mokaRssMb());
+            System.out.println();
+            printLatency(12, "moka-web JAR", served.mokaLatency(), "Spring Boot JAR", served.gradleLatency());
+        } finally {
+            Files.writeString(mokaServiceFile, mokaServiceOriginal);
+            Files.writeString(gradleServiceFile, gradleServiceOriginal);
+            Files.writeString(mokaTestFile, mokaTestOriginal);
+            Files.writeString(gradleTestFile, gradleTestOriginal);
+        }
     }
 
-    private static void printLatency(HttpBench.Latency mokaLatency, HttpBench.Latency gradleLatency) {
-        System.out.println("7. HTTP GET /get response time (first request + 200 warmup + 1000 measured keep-alive requests):");
-        System.out.printf("   %-30s%s%n", "moka run:", mokaLatency.format());
-        System.out.printf("   %-30s%s%n", "gradle run:", gradleLatency.format());
+    // Both JARs run under the same java command, at the same time, so the latency row compares the two
+    // builds and nothing else.
+    private Served serveJars(Path mokaAppDir, String mokaJar, Path gradleAppDir, String gradleJar) throws IOException, InterruptedException {
+        try (Proc.Server mokaServer = Proc.Server.start(mokaAppDir, NO_ENV, java, "-jar", mokaJar);
+             Proc.Server gradleServer = Proc.Server.start(gradleAppDir, NO_ENV, java, "-jar", gradleJar)) {
+            HttpBench.Latency[] latencies = HttpBench.measureInTurns(mokaServer.port(), gradleServer.port(), 200, 1000);
+            return new Served(latencies[0], latencies[1], rssMb(Long.toString(mokaServer.pid())), rssMb(Long.toString(gradleServer.pid())));
+        }
+    }
+
+    private void responseOnly() throws Exception {
+        printJarLatency(root.resolve("moka-app"), root.resolve("gradle-app"), OUT.resolve("moka-app.jar").toString());
+    }
+
+    private void printJarLatency(Path mokaAppDir, Path gradleAppDir, String mokaJar) throws IOException, InterruptedException {
+        moka(mokaAppDir, "build", "-o", mokaJar);
+        time(gradleAppDir, GRADLE, "--configuration-cache", "jar");
+        Served served = serveJars(mokaAppDir, mokaJar, gradleAppDir, gradleAppDir.resolve("build/libs/microserver.jar").toString());
+        printLatency(7, "moka JAR", served.mokaLatency(), "gradle JAR", served.gradleLatency());
+    }
+
+    private static void printLatency(int number, String mokaLabel, HttpBench.Latency mokaLatency, String gradleLabel, HttpBench.Latency gradleLatency) {
+        System.out.println(number + ". HTTP GET /get response time (first request + 200 warmup + 1000 measured keep-alive requests, the two servers in turns):");
+        System.out.printf("   %-30s%s%n", mokaLabel + ":", mokaLatency.format());
+        System.out.printf("   %-30s%s%n", gradleLabel + ":", gradleLatency.format());
     }
 
     private double moka(Path workingDir, String... args) throws IOException, InterruptedException {
@@ -342,13 +476,6 @@ public final class Bench {
         }
     }
 
-    private static HttpBench.Latency latency(Path workingDir, Map<String, String> environment, String... command)
-            throws IOException, InterruptedException {
-        try (Proc.Server server = Proc.Server.start(workingDir, environment, command)) {
-            return HttpBench.measure(server.port(), 200, 1000);
-        }
-    }
-
     private double mokaDaemonRssMb() throws IOException, InterruptedException {
         Matcher matcher = DAEMON_PID.matcher(Proc.run(null, MOKA_ENV, moka, "daemon", "status").out());
         return matcher.find() ? rssMb(matcher.group(1)) : 0;
@@ -359,13 +486,18 @@ public final class Bench {
         return rssKilobytes.isEmpty() ? 0 : Long.parseLong(rssKilobytes) / 1024.0;
     }
 
-    private static double gradleDaemonRssMb() throws IOException, InterruptedException {
-        return Proc.run(null, NO_ENV, "ps", "-eo", "pid=,rss=,command=").out().lines()
-                .filter(line -> line.contains("GradleDaemon"))
-                .map(line -> line.strip().split("\\s+", 3))
-                .mapToDouble(parts -> Long.parseLong(parts[1]) / 1024.0)
-                .max()
-                .orElse(0);
+    // gradle --status lists the daemons of this Gradle version only, so a daemon another build left running is not counted.
+    private static double gradleDaemonRssMb(Path project) throws IOException, InterruptedException {
+        String status = Proc.run(project, NO_ENV, GRADLE, "--status").out();
+        Matcher matcher = LIVE_GRADLE_DAEMON.matcher(status);
+        if (!matcher.find()) {
+            throw new IllegalStateException("No live Gradle daemon in gradle --status:\n" + status);
+        }
+        double largestMb = 0;
+        do {
+            largestMb = Math.max(largestMb, rssMb(matcher.group(1)));
+        } while (matcher.find());
+        return largestMb;
     }
 
     private void resetMoka() throws IOException, InterruptedException {
@@ -404,6 +536,20 @@ public final class Bench {
 
     private static void row(String label, double[] samples, double[] mokaSamples) {
         System.out.printf("   %-30s%s  %s%n", label + ":", Stats.summary(samples), Stats.versus(samples, mokaSamples));
+    }
+
+    private static void megabytes(String label, double megabytes, double mokaMegabytes) {
+        System.out.printf("   %-30s%7.2f MiB%s%n", label + ":", megabytes,
+                mokaMegabytes > 0 ? "  (%.1fx larger)".formatted(megabytes / mokaMegabytes) : "");
+    }
+
+    private static void bumpRevision(Path file, int revision) throws IOException {
+        String source = Files.readString(file);
+        String edited = source.replaceFirst("REV = \\d+", "REV = " + revision);
+        if (edited.equals(source)) {
+            throw new IllegalStateException("No other REV to replace in " + file);
+        }
+        Files.writeString(file, edited);
     }
 
     private static String[] command(String program, String... args) {
@@ -446,6 +592,22 @@ public final class Bench {
 
                     public static void main(String[] args) {
                         System.out.println(new Gson().toJson(Map.of("author", "John Doe")));
+                    }
+                }
+                """.formatted(revision);
+    }
+
+    private static String webAuthorSource(int revision) {
+        return """
+                package authors;
+
+                public final class AuthorService {
+
+                    private static final int REV = %d;
+                    private static final AuthorProfile AUTHOR = new AuthorProfile("John Doe");
+
+                    public AuthorProfile currentAuthor() {
+                        return REV >= 0 ? AUTHOR : AUTHOR;
                     }
                 }
                 """.formatted(revision);

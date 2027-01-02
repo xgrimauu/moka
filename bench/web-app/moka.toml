@@ -1,0 +1,11 @@
+org = "com.xavi"
+name = "web-app"
+java = 25
+main = "authors.Main"
+
+[dependencies]
+moka-web = "github.com/xgrimauu/moka-web@v0.4.0"
+
+# Generates the JSON adapters for the @Json records at compile time.
+[processors]
+"io.avaje:avaje-jsonb-generator" = "3.17"

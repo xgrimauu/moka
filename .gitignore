@@ -5,6 +5,8 @@ bench/gradle-app/build/
 bench/gradle-app/.gradle/
 bench/gradle-gson-app/build/
 bench/gradle-gson-app/.gradle/
+bench/gradle-web-app/build/
+bench/gradle-web-app/.gradle/
 *.class
 __pycache__/
 *.jar
