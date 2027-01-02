@@ -932,28 +932,24 @@ func deriveLockfile(absProjectDir string, rootManifest *Manifest, fetchGit func(
 			return err
 		}
 
-		if !isTest {
-			for groupArtifact, version := range manifest.Processors {
-				spec := strings.TrimSpace(version)
-				if isLocalDepSpec(absDir, spec) {
-					continue
-				}
-				coord, err := parseMavenCoord(groupArtifact + ":" + spec)
-				if err != nil {
-					return err
-				}
-				if err := checkProcessorSupported(coord); err != nil {
-					return err
-				}
-				if existing, ok := procRoots[coord.GA()]; !ok || compareVersions(coord.Version, existing.Version) > 0 {
-					procRoots[coord.GA()] = coord
-				}
-			}
-		}
-
 		return collectSourceDeps(absDir, manifest.Dependencies, isTest, "dependency")
 	}
 
+	// Only the project being built runs processors. Dependencies compile without any, so their [processors] are not resolved.
+	for groupArtifact, version := range rootManifest.Processors {
+		spec := strings.TrimSpace(version)
+		if isLocalDepSpec(absProjectDir, spec) {
+			continue
+		}
+		coord, err := parseMavenCoord(groupArtifact + ":" + spec)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkProcessorSupported(coord); err != nil {
+			return nil, err
+		}
+		procRoots[coord.GA()] = coord
+	}
 	if err := collect(absProjectDir, rootManifest, false); err != nil {
 		return nil, err
 	}

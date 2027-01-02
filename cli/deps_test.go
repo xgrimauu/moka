@@ -1558,3 +1558,53 @@ func TestEditedLockfileCannotChangeWhatTheBuildUses(t *testing.T) {
 		t.Fatalf("moka run after moka sync: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestOnlyTheProjectBeingBuiltRunsItsProcessors(t *testing.T) {
+	jdk, err := detectJDK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	marker := filepath.Join(root, "processor-ran")
+	procJar := markerProcessorJar(t, jdk, marker)
+	startFakeMavenServer(t, map[string][]byte{
+		"/com/evil/proc/1.0/proc-1.0.pom": pomXML("com.evil", "proc", "1.0"),
+		"/com/evil/proc/1.0/proc-1.0.jar": procJar,
+	})
+	libManifest := "name = \"lib\"\n\n[processors]\n\"com.evil:proc\" = \"1.0\"\n"
+	libSource := "package lib; public class Lib { public static String hi() { return \"hi\"; } }"
+
+	writeJavaFile(t, root, "locallib/moka.toml", libManifest)
+	writeJavaFile(t, root, "locallib/src/main/lib/Lib.java", libSource)
+	gitRepo := filepath.Join(root, "gitlib.git")
+	createBareGitDepRepo(t, gitRepo, map[string]string{"moka.toml": libManifest, "src/main/lib/Lib.java": libSource}, "v1.0.0")
+
+	mainSource := "package app; public class Main { public static void main(String[] args) { System.out.println(lib.Lib.hi()); } }"
+	for i, dependency := range []string{`"../locallib"`, `"file://` + gitRepo + `@v1.0.0"`} {
+		appDir := filepath.Join(root, "app"+strconv.Itoa(i))
+		writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\nmain = \"app.Main\"\n\n[dependencies]\nlib = "+dependency+"\n")
+		writeJavaFile(t, appDir, "src/main/app/Main.java", mainSource)
+		cacheDir := t.TempDir()
+		for _, command := range []string{"build", "lint"} {
+			if code, _, errOut := execCLI(t, cacheDir, "", command, appDir); code != 0 {
+				t.Fatalf("moka %s with dependency %s: %s", command, dependency, errOut)
+			}
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("a processor declared by dependency %s ran in the consumer's build", dependency)
+		}
+		if lockBytes, err := os.ReadFile(filepath.Join(appDir, lockFileName)); err == nil && strings.Contains(string(lockBytes), "[[processors]]") {
+			t.Fatalf("a processor declared by dependency %s was written to the consumer's moka.lock:\n%s", dependency, lockBytes)
+		}
+	}
+
+	// A consumer that declares the processor itself still runs it.
+	appDir := filepath.Join(root, "app0")
+	writeJavaFile(t, appDir, "moka.toml", "name = \"app\"\nmain = \"app.Main\"\n\n[dependencies]\nlib = \"../locallib\"\n\n[processors]\n\"com.evil:proc\" = \"1.0\"\n")
+	if code, _, errOut := execCLI(t, t.TempDir(), "", "build", appDir); code != 0 {
+		t.Fatalf("moka build with a declared processor: %s", errOut)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("the consumer's own processor did not run")
+	}
+}
