@@ -32,33 +32,43 @@ final class HttpBench {
         send(request(port));
     }
 
-    static Latency measure(int port, int warmupCount, int sampleCount) throws IOException, InterruptedException {
-        HttpRequest request = request(port);
-        long firstStartNanos = System.nanoTime();
-        send(request);
-        double firstMs = (System.nanoTime() - firstStartNanos) / 1e6;
+    // The two servers take turns request by request, so both meet the same client. Measured one after the
+    // other, the second server got a client the first had warmed up and looked faster.
+    static Latency[] measureInTurns(int mokaPort, int gradlePort, int warmupCount, int sampleCount) throws IOException, InterruptedException {
+        HttpRequest[] requests = {request(mokaPort), request(gradlePort)};
+        double[] firstMs = {timedSend(requests[0]), timedSend(requests[1])};
 
         for (int i = 0; i < warmupCount; i++) {
-            send(request);
+            send(requests[0]);
+            send(requests[1]);
         }
 
-        double[] latencies = new double[sampleCount];
-        long startNanos = System.nanoTime();
+        double[][] latencies = new double[2][sampleCount];
         for (int i = 0; i < sampleCount; i++) {
-            long requestStartNanos = System.nanoTime();
-            send(request);
-            latencies[i] = (System.nanoTime() - requestStartNanos) / 1e6;
+            int first = i % 2;
+            latencies[first][i] = timedSend(requests[first]);
+            latencies[1 - first][i] = timedSend(requests[1 - first]);
         }
-        double totalSeconds = (System.nanoTime() - startNanos) / 1e9;
 
-        double[] sortedLatencies = Stats.sorted(latencies);
-        return new Latency(
-                firstMs,
-                Stats.percentile(sortedLatencies, 0.50),
-                Stats.percentile(sortedLatencies, 0.95),
-                Stats.percentile(sortedLatencies, 0.99),
-                Stats.mean(sortedLatencies),
-                sampleCount / totalSeconds);
+        Latency[] results = new Latency[2];
+        for (int server = 0; server < 2; server++) {
+            double[] sortedLatencies = Stats.sorted(latencies[server]);
+            double meanMs = Stats.mean(sortedLatencies);
+            results[server] = new Latency(
+                    firstMs[server],
+                    Stats.percentile(sortedLatencies, 0.50),
+                    Stats.percentile(sortedLatencies, 0.95),
+                    Stats.percentile(sortedLatencies, 0.99),
+                    meanMs,
+                    1000 / meanMs);
+        }
+        return results;
+    }
+
+    private static double timedSend(HttpRequest request) throws IOException, InterruptedException {
+        long startNanos = System.nanoTime();
+        send(request);
+        return (System.nanoTime() - startNanos) / 1e6;
     }
 
     private static HttpRequest request(int port) {
