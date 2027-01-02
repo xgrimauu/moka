@@ -145,6 +145,8 @@ type mavenResolver struct {
 	repoURL  string
 	cacheDir string
 	client   *http.Client
+	// skipDownloads resolves coordinates from POMs only, to verify moka.lock.
+	skipDownloads bool
 
 	mu       sync.Mutex
 	pomCache map[string]*resolvedPOM
@@ -529,6 +531,12 @@ func writeCachedCoordSHA(cacheDir string, coord mavenCoord, jarURL, shaHex strin
 
 func (resolver *mavenResolver) downloadAndAuditParallel(coords []mavenCoord) ([]LockedJar, error) {
 	results := make([]LockedJar, len(coords))
+	if resolver.skipDownloads {
+		for i, coord := range coords {
+			results[i] = LockedJar{Coord: coord.String()}
+		}
+		return results, nil
+	}
 	downloadErrs := make([]error, len(coords))
 
 	semaphore := make(chan struct{}, 8)

@@ -61,6 +61,16 @@ type Lockfile struct {
 	Maven        []LockedJar `toml:"maven,omitempty"`
 	TestMaven    []LockedJar `toml:"test_maven,omitempty"`
 	Processors   []LockedJar `toml:"processors,omitempty"`
+
+	// digest identifies the file's bytes and the Maven repository they were checked against.
+	digest string
+}
+
+func lockDigest(raw []byte) string {
+	hasher := sha256.New()
+	hasher.Write([]byte(mavenRepoURL() + "\n"))
+	hasher.Write(raw)
+	return hex.EncodeToString(hasher.Sum(nil))
 }
 
 type LockedGit struct {
@@ -382,6 +392,7 @@ func loadLockfile(projectDir string) (*Lockfile, bool, error) {
 	if lockfile.Version != lockVersion {
 		return nil, false, nil
 	}
+	lockfile.digest = lockDigest(raw)
 	return &lockfile, true, nil
 }
 
@@ -430,7 +441,9 @@ func saveLockfile(projectDir string, lockfile *Lockfile) error {
 	writeJars("test_maven", lockfile.TestMaven)
 	writeJars("processors", lockfile.Processors)
 
-	return writeFileAtomic(filepath.Join(projectDir, lockFileName), []byte(builder.String()))
+	raw := []byte(builder.String())
+	lockfile.digest = lockDigest(raw)
+	return writeFileAtomic(filepath.Join(projectDir, lockFileName), raw)
 }
 
 func writeFileAtomic(path string, data []byte) error {
